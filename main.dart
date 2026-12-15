@@ -78,7 +78,12 @@ class _ScanPageState extends State<ScanPage> {
       setState(() => error = 'Allow Nearby devices permission to find your battery.');
       return;
     }
-    if (FlutterBluePlus.adapterStateNow != BluetoothAdapterState.on) {
+    final btState = await FlutterBluePlus.adapterState
+        .where((s) => s != BluetoothAdapterState.unknown)
+        .first
+        .timeout(const Duration(seconds: 5),
+            onTimeout: () => BluetoothAdapterState.unknown);
+    if (btState != BluetoothAdapterState.on) {
       setState(() => error = 'Turn Bluetooth on, then scan again.');
       return;
     }
