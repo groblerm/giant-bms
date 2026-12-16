@@ -33,6 +33,10 @@ class DalyClient extends ChangeNotifier {
   final List<_Sample> _samples = [];
   bool _starting = false;
   bool _disposed = false;
+  List<double> cells = []; // volts
+  List<double> temps = []; // deg C
+  int? cycles;
+  final List<double> currentHistory = []; // ~1 per second, last 10 min
   int txCount = 0, rxCount = 0;
   String lastError = '';
   bool _useRead = false, _polling = false;
@@ -189,6 +193,15 @@ class DalyClient extends ChangeNotifier {
     soc = u16(84) / 10.0;
     final rem = u16(96) / 10.0;
     if (soc! > 5 && rem > 0 && rem / (soc! / 100) < 1000) remainingAh = rem;
+    final nCells = u16(98).clamp(0, 32).toInt();
+    if (nCells > 0 && p.length >= nCells * 2) {
+      cells = [for (var i = 0; i < nCells; i++) u16(i * 2) / 1000.0];
+    }
+    final nTemps = u16(100).clamp(0, 8).toInt();
+    temps = [for (var i = 0; i < nTemps; i++) u16(64 + i * 2) - 40.0];
+    cycles = u16(102);
+    currentHistory.add(current!);
+    if (currentHistory.length > 600) currentHistory.removeAt(0);
     _samples.add(_Sample(DateTime.now(), current!));
     final cutoff = DateTime.now().subtract(const Duration(seconds: 45));
     _samples.removeWhere((s) => s.t.isBefore(cutoff));
