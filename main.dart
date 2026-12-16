@@ -35,14 +35,56 @@ class GiantBmsApp extends StatelessWidget {
           appBarTheme: const AppBarTheme(
               backgroundColor: bg, elevation: 0, foregroundColor: ink),
         ),
-        home: const ScanPage(),
+        home: const Launcher(),
       );
 }
 
 // ───────────────────────── Scan ─────────────────────────
 
+/// Opens the last used battery straight away, or the scan screen the first time.
+class Launcher extends StatefulWidget {
+  const Launcher({super.key});
+  @override
+  State<Launcher> createState() => _LauncherState();
+}
+
+class _LauncherState extends State<Launcher> {
+  bool loaded = false;
+  String? lastId;
+  String lastName = '';
+
+  @override
+  void initState() {
+    super.initState();
+    SharedPreferences.getInstance().then((p) {
+      if (!mounted) return;
+      setState(() {
+        lastId = p.getString('lastId');
+        lastName = p.getString('lastName') ?? '';
+        loaded = true;
+      });
+    }).catchError((_) {
+      if (mounted) setState(() => loaded = true);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!loaded) return const Scaffold(backgroundColor: bg);
+    if (lastId == null) return const ScanPage();
+    return Dashboard(device: BluetoothDevice.fromId(lastId!), name: lastName);
+  }
+}
+
+Future<void> saveLastDevice(BluetoothDevice d) async {
+  final p = await SharedPreferences.getInstance();
+  await p.setString('lastId', d.remoteId.str);
+  await p.setString('lastName', d.platformName);
+}
+
 class ScanPage extends StatefulWidget {
-  const ScanPage({super.key});
+  const ScanPage({super.key, this.canCancel = false});
+  final bool canCancel;
   @override
   State<ScanPage> createState() => _ScanPageState();
 }
@@ -104,7 +146,21 @@ class _ScanPageState extends State<ScanPage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Find your battery')),
+      appBar: AppBar(
+        title: const Text('Find your battery'),
+        actions: [
+          if (widget.canCancel)
+            TextButton(
+              onPressed: () async {
+                await FlutterBluePlus.stopScan();
+                if (!context.mounted) return;
+                Navigator.pushReplacement(
+                    context, MaterialPageRoute(builder: (_) => const Launcher()));
+              },
+              child: const Text('Cancel'),
+            ),
+        ],
+      ),
       floatingActionButton: FloatingActionButton.extended(
         onPressed: scanning ? null : scan,
         backgroundColor: scanning ? surface : chargeC,
@@ -139,10 +195,13 @@ class _ScanPageState extends State<ScanPage> {
                       onTap: () async {
                         await FlutterBluePlus.stopScan();
                         if (!context.mounted) return;
-                        Navigator.push(
+                        await saveLastDevice(r.device);
+                        if (!context.mounted) return;
+                        Navigator.pushReplacement(
                             context,
                             MaterialPageRoute(
-                                builder: (_) => Dashboard(device: r.device)));
+                                builder: (_) => Dashboard(
+                                    device: r.device, name: r.device.platformName)));
                       },
                     );
                   }).toList(),
@@ -219,8 +278,9 @@ class _View {
 }
 
 class Dashboard extends StatefulWidget {
-  const Dashboard({super.key, required this.device});
+  const Dashboard({super.key, required this.device, required this.name});
   final BluetoothDevice device;
+  final String name;
   @override
   State<Dashboard> createState() => _DashboardState();
 }
@@ -331,7 +391,7 @@ class _DashboardState extends State<Dashboard> {
           builder: (context, _) => Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text(widget.device.platformName,
+              Text(widget.name.isEmpty ? widget.device.remoteId.str : widget.name,
                   style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w600)),
               const SizedBox(height: 3),
               Row(children: [
@@ -358,7 +418,22 @@ class _DashboardState extends State<Dashboard> {
               tooltip: 'Car mode',
               icon: Icon(car ? Icons.close : Icons.directions_car),
               onPressed: _toggleCar),
-          IconButton(icon: const Icon(Icons.tune), onPressed: _settings),
+          PopupMenuButton<String>(
+            icon: const Icon(Icons.more_vert),
+            color: surface,
+            onSelected: (v) {
+              if (v == 'settings') {
+                _settings();
+              } else if (v == 'new') {
+                Navigator.pushReplacement(context,
+                    MaterialPageRoute(builder: (_) => const ScanPage(canCancel: true)));
+              }
+            },
+            itemBuilder: (_) => const [
+              PopupMenuItem(value: 'settings', child: Text('Settings')),
+              PopupMenuItem(value: 'new', child: Text('Find new device')),
+            ],
+          ),
         ],
       ),
       body: Container(
