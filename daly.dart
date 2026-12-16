@@ -54,6 +54,7 @@ class DalyClient extends ChangeNotifier {
   final List<LogRow> log = [];
   int _lastLogSec = 0;
   final List<double> currentHistory = []; // ~1 per second, last 10 min
+  final List<double> cellSumHistory = []; // sum of cell volts, same timing
   int txCount = 0, rxCount = 0;
   String lastError = '';
   bool _useRead = false, _polling = false;
@@ -242,13 +243,22 @@ class DalyClient extends ChangeNotifier {
     cycles = u16(102);
     currentHistory.add(current!);
     if (currentHistory.length > 600) currentHistory.removeAt(0);
+    cellSumHistory.add(cells.isEmpty ? (voltage ?? 0) : cells.reduce((a, b) => a + b));
+    if (cellSumHistory.length > 600) cellSumHistory.removeAt(0);
 
     // history log
     final nowSec = nowT.millisecondsSinceEpoch ~/ 1000;
     if (nowSec - _lastLogSec >= 30) {
       _lastLogSec = nowSec;
+      var lowIdx = 0, dMv = 0;
+      if (cells.isNotEmpty) {
+        final cmn = cells.reduce(math.min), cmx = cells.reduce(math.max);
+        dMv = ((cmx - cmn) * 1000).round();
+        lowIdx = cells.indexOf(cmn) + 1;
+      }
       log.add(LogRow(nowSec, soc!, voltage!, current!,
-          temps.isEmpty ? 0 : temps.reduce(math.max)));
+          temps.isEmpty ? 0 : temps.reduce(math.max),
+          delta: dMv, lowCell: lowIdx));
       if (log.length > 10000) log.removeRange(0, log.length - 10000);
     }
 
@@ -333,7 +343,7 @@ class DalyClient extends ChangeNotifier {
   // ---- history log helpers ----
   String encodeLog() => log
       .map((r) =>
-          '${r.t},${r.soc.toStringAsFixed(1)},${r.v.toStringAsFixed(1)},${r.a.toStringAsFixed(1)},${r.temp.toStringAsFixed(0)}')
+          '${r.t},${r.soc.toStringAsFixed(1)},${r.v.toStringAsFixed(1)},${r.a.toStringAsFixed(1)},${r.temp.toStringAsFixed(0)},${r.delta},${r.lowCell}')
       .join(';');
 
   void loadLog(String s) {
@@ -341,24 +351,26 @@ class DalyClient extends ChangeNotifier {
     if (s.isEmpty) return;
     for (final part in s.split(';')) {
       final f = part.split(',');
-      if (f.length != 5) continue;
+      if (f.length != 5 && f.length != 7) continue;
       final t = int.tryParse(f[0]);
       final a = double.tryParse(f[1]);
       final b = double.tryParse(f[2]);
       final c = double.tryParse(f[3]);
       final d = double.tryParse(f[4]);
       if (t == null || a == null || b == null || c == null || d == null) continue;
-      log.add(LogRow(t, a, b, c, d));
+      log.add(LogRow(t, a, b, c, d,
+          delta: f.length == 7 ? (int.tryParse(f[5]) ?? 0) : 0,
+          lowCell: f.length == 7 ? (int.tryParse(f[6]) ?? 0) : 0));
     }
   }
 
   String csv(int hours) {
     final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-    final b = StringBuffer('time,charge_percent,volts,amps,temp_c\n');
+    final b = StringBuffer('time,charge_percent,volts,amps,temp_c,delta_mv,lowest_cell\n');
     for (final r in log) {
       if (hours == 0 || r.t >= now - hours * 3600) {
         final time = DateTime.fromMillisecondsSinceEpoch(r.t * 1000).toIso8601String();
-        b.writeln('$time,${r.soc.toStringAsFixed(1)},${r.v.toStringAsFixed(1)},${r.a.toStringAsFixed(1)},${r.temp.toStringAsFixed(0)}');
+        b.writeln('$time,${r.soc.toStringAsFixed(1)},${r.v.toStringAsFixed(1)},${r.a.toStringAsFixed(1)},${r.temp.toStringAsFixed(0)},${r.delta},${r.lowCell}');
       }
     }
     return b.toString();
@@ -418,7 +430,9 @@ class _Sample {
 }
 
 class LogRow {
-  LogRow(this.t, this.soc, this.v, this.a, this.temp);
+  LogRow(this.t, this.soc, this.v, this.a, this.temp, {this.delta = 0, this.lowCell = 0});
   final int t; // seconds since epoch
   final double soc, v, a, temp;
+  final int delta; // cell imbalance in mV
+  final int lowCell; // 1-based number of the lowest cell, 0 = unknown
 }

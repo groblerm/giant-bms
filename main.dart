@@ -424,12 +424,16 @@ class _DashboardState extends State<Dashboard> {
             onSelected: (v) {
               if (v == 'settings') {
                 _settings();
+              } else if (v == 'health') {
+                Navigator.push(context,
+                    MaterialPageRoute(builder: (_) => HealthPage(bms: bms)));
               } else if (v == 'new') {
                 Navigator.pushReplacement(context,
                     MaterialPageRoute(builder: (_) => const ScanPage(canCancel: true)));
               }
             },
             itemBuilder: (_) => const [
+              PopupMenuItem(value: 'health', child: Text('Health check')),
               PopupMenuItem(value: 'settings', child: Text('Settings')),
               PopupMenuItem(value: 'new', child: Text('Find new device')),
             ],
@@ -524,6 +528,39 @@ class _DashboardState extends State<Dashboard> {
             _bigStat('WATTS',
                 (v != null && cur != null) ? (v * cur).abs().toStringAsFixed(0) : '--', powerC),
           ]),
+        ]),
+      ),
+    );
+  }
+
+  Widget _healthCard() {
+    final worst = overallLevel(buildHealth(bms));
+    final c = levelColor(worst);
+    return InkWell(
+      borderRadius: BorderRadius.circular(18),
+      onTap: () => Navigator.push(
+          context, MaterialPageRoute(builder: (_) => HealthPage(bms: bms))),
+      child: Container(
+        padding: const EdgeInsets.all(16),
+        decoration: cardDecoration(),
+        child: Row(children: [
+          Container(
+            width: 36,
+            height: 36,
+            decoration: BoxDecoration(
+                color: c.withOpacity(0.15), borderRadius: BorderRadius.circular(11)),
+            child: Icon(Icons.health_and_safety_outlined, size: 20, color: c),
+          ),
+          const SizedBox(width: 14),
+          Expanded(
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              const Text('Battery health', style: TextStyle(color: dim, fontSize: 13)),
+              const SizedBox(height: 2),
+              Text(verdictText(worst),
+                  style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700, color: c)),
+            ]),
+          ),
+          const Icon(Icons.chevron_right, color: dim),
         ]),
       ),
     );
@@ -733,6 +770,8 @@ class _DashboardState extends State<Dashboard> {
                   value: bms.cycles?.toString() ?? '--',
                   unit: '')),
         ]),
+        const SizedBox(height: 12),
+        _healthCard(),
         const SizedBox(height: 12),
         _statusCard(),
         if (bms.cells.isNotEmpty) ...[
@@ -963,6 +1002,12 @@ class _HistoryPageState extends State<HistoryPage> {
                       'Temperature',
                       '${rows.last.temp.toStringAsFixed(0)} °C',
                       _LinePainter(rows.map((r) => r.temp).toList(), tempC)),
+                  if (rows.any((r) => r.delta > 0))
+                    _chartCard(
+                        'Cell imbalance',
+                        '${rows.last.delta} mV',
+                        _LinePainter(rows.map((r) => r.delta.toDouble()).toList(), powerC,
+                            minV: 0)),
                 ],
                 const SizedBox(height: 12),
                 Row(children: [
@@ -1008,6 +1053,278 @@ class _HistoryPageState extends State<HistoryPage> {
                     ),
                   ),
                 ]),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+  }
+}
+
+// ───────────────────────── Health check ─────────────────────────
+
+enum HLevel { good, watch, bad, info }
+
+Color levelColor(HLevel l) {
+  switch (l) {
+    case HLevel.good:
+      return chargeC;
+    case HLevel.watch:
+      return drawC;
+    case HLevel.bad:
+      return lowC;
+    case HLevel.info:
+      return voltC;
+  }
+}
+
+IconData levelIcon(HLevel l) {
+  switch (l) {
+    case HLevel.good:
+      return Icons.check_circle_outline;
+    case HLevel.watch:
+      return Icons.visibility_outlined;
+    case HLevel.bad:
+      return Icons.warning_amber_rounded;
+    case HLevel.info:
+      return Icons.info_outline;
+  }
+}
+
+class HealthItem {
+  HealthItem(this.level, this.title, this.value, this.detail);
+  final HLevel level;
+  final String title, value, detail;
+}
+
+HLevel overallLevel(List<HealthItem> items) {
+  if (items.any((i) => i.level == HLevel.bad)) return HLevel.bad;
+  if (items.any((i) => i.level == HLevel.watch)) return HLevel.watch;
+  return HLevel.good;
+}
+
+String verdictText(HLevel l) => l == HLevel.bad
+    ? 'Needs attention'
+    : l == HLevel.watch
+        ? 'Worth watching'
+        : 'Looking healthy';
+
+List<HealthItem> buildHealth(DalyClient b) {
+  final items = <HealthItem>[];
+  final cells = b.cells;
+
+  if (cells.length >= 2) {
+    final mn = cells.reduce(math.min), mx = cells.reduce(math.max);
+    final avg = cells.reduce((a, c) => a + c) / cells.length;
+    final dMv = ((mx - mn) * 1000).round();
+    final lowIdx = cells.indexOf(mn) + 1, highIdx = cells.indexOf(mx) + 1;
+
+    final bal = dMv < 40 ? HLevel.good : dMv < 100 ? HLevel.watch : HLevel.bad;
+    items.add(HealthItem(
+        bal,
+        'Cell balance',
+        '$dMv mV',
+        'The gap between the highest cell (cell $highIdx) and the lowest (cell $lowIdx). ${bal == HLevel.good ? 'The cells are well matched.' : 'Cells compare best when the pack is nearly full or has rested for a while, so check again after a full charge.'}'));
+
+    // weakest cell, using the saved history where there is enough of it
+    final recent = b.log.length > 2000 ? b.log.sublist(b.log.length - 2000) : b.log;
+    final counts = <int, int>{};
+    var total = 0;
+    for (final r in recent) {
+      if (r.lowCell > 0) {
+        counts[r.lowCell] = (counts[r.lowCell] ?? 0) + 1;
+        total++;
+      }
+    }
+    if (total >= 20) {
+      var topIdx = counts.keys.first;
+      counts.forEach((k, v) {
+        if (v > counts[topIdx]!) topIdx = k;
+      });
+      final share = counts[topIdx]! / total;
+      final topV = topIdx <= cells.length ? cells[topIdx - 1] : mn;
+      final below = ((avg - topV) * 1000).round();
+      final lvl = (share >= 0.8 && below >= 80)
+          ? HLevel.bad
+          : (share >= 0.8 && below >= 40)
+              ? HLevel.watch
+              : HLevel.good;
+      items.add(HealthItem(
+          lvl,
+          'Weakest cell',
+          'Cell $topIdx',
+          'Cell $topIdx has been the lowest in ${(share * 100).round()}% of the last $total logged readings and sits $below mV below the pack average. ${lvl == HLevel.good ? 'No single cell is consistently lagging.' : 'A cell that always lags usually holds a little less charge than the others, which limits how much of the pack you can use.'}'));
+    } else {
+      final below = ((avg - mn) * 1000).round();
+      final lvl = below >= 80 ? HLevel.bad : below >= 40 ? HLevel.watch : HLevel.good;
+      items.add(HealthItem(
+          lvl,
+          'Weakest cell',
+          'Cell $lowIdx',
+          'Cell $lowIdx is the lowest right now, $below mV below the pack average. Leave the app running for a while so it can tell whether it is always the same cell.'));
+    }
+
+    // voltage limits
+    var vl = HLevel.good;
+    var vd = 'All cells are between ${mn.toStringAsFixed(2)} V and ${mx.toStringAsFixed(2)} V.';
+    if (mx >= 3.65) {
+      vl = HLevel.bad;
+      vd = 'A cell is at ${mx.toStringAsFixed(3)} V, at or above the usual 3.65 V upper limit.';
+    } else if (mn <= 2.9) {
+      vl = HLevel.bad;
+      vd = 'A cell is down at ${mn.toStringAsFixed(3)} V, which is very low.';
+    } else if (mn <= 3.0) {
+      vl = HLevel.watch;
+      vd = 'A cell is getting low at ${mn.toStringAsFixed(3)} V. Recharge soon.';
+    }
+    items.add(HealthItem(vl, 'Cell voltage range',
+        '${mn.toStringAsFixed(2)} to ${mx.toStringAsFixed(2)} V', vd));
+  }
+
+  // temperature
+  final t = b.temps;
+  if (t.isNotEmpty) {
+    final hi = t.reduce(math.max), lo = t.reduce(math.min);
+    final charging = (b.avgCurrent ?? 0) > 0.3;
+    var lvl = HLevel.good;
+    var d = 'Normal. Roughly 5 to 45 °C is comfortable for LiFePO4, and charging should not happen below 0 °C.';
+    if (hi >= 55) {
+      lvl = HLevel.bad;
+      d = 'Running hot. Reduce the load or improve ventilation.';
+    } else if (hi >= 45) {
+      lvl = HLevel.watch;
+      d = 'A little warm. Keep an eye on it under heavy load or charging.';
+    } else if (charging && lo < 0) {
+      lvl = HLevel.bad;
+      d = 'Charging below 0 °C can permanently damage lithium iron phosphate cells.';
+    } else if (lo < 5) {
+      lvl = HLevel.watch;
+      d = 'Cold. Charging is not recommended below 0 °C.';
+    } else if (t.length > 1 && hi - lo >= 8) {
+      lvl = HLevel.watch;
+      d = 'The two sensors differ by ${(hi - lo).toStringAsFixed(0)} °C, so one part of the pack is warmer than the other.';
+    }
+    items.add(HealthItem(lvl, 'Temperature',
+        '${t.map((x) => x.toStringAsFixed(0)).join(' / ')} °C', d));
+  }
+
+  // protection alarms
+  items.add(b.hasAlarm
+      ? HealthItem(HLevel.bad, 'Protection alarms', 'Active', b.activeAlarms.join(', '))
+      : HealthItem(HLevel.good, 'Protection alarms', 'None',
+          'The BMS is not reporting any warnings or protections.'));
+
+  // rough internal resistance from how pack voltage follows current
+  final iH = b.currentHistory, vH = b.cellSumHistory;
+  final n = math.min(iH.length, vH.length);
+  var irValue = 'Not enough data';
+  var irDetail = 'Needs a clear change in load (about 3 A or more) within the last 10 minutes. Switch something on or off, then check again.';
+  if (n >= 60) {
+    final I = iH.sublist(iH.length - n), V = vH.sublist(vH.length - n);
+    final mI = I.reduce((a, c) => a + c) / n, mV = V.reduce((a, c) => a + c) / n;
+    var cov = 0.0, varI = 0.0;
+    for (var k = 0; k < n; k++) {
+      cov += (I[k] - mI) * (V[k] - mV);
+      varI += (I[k] - mI) * (I[k] - mI);
+    }
+    final range = I.reduce(math.max) - I.reduce(math.min);
+    if (varI > 0 && range >= 3) {
+      final r = cov / varI * 1000;
+      if (r > 0.5 && r < 200) {
+        irValue = '${r.toStringAsFixed(1)} mΩ';
+        irDetail = 'A rough estimate of the pack resistance, from how voltage moves with current over the last 10 minutes. Treat it as a trend to compare over time, not an exact figure.';
+      }
+    }
+  }
+  items.add(HealthItem(HLevel.info, 'Internal resistance (rough)', irValue, irDetail));
+
+  if (b.cycles != null) {
+    items.add(HealthItem(
+        HLevel.info,
+        'Charge cycles',
+        '${b.cycles}',
+        b.cycles! < 1000
+            ? 'Low wear so far. LiFePO4 batteries are usually rated for thousands of cycles; check the figure on your spec sheet.'
+            : 'Check this against the cycle rating on your spec sheet.'));
+  }
+  return items;
+}
+
+Widget healthTile(HealthItem i) {
+  final c = levelColor(i.level);
+  return Container(
+    margin: const EdgeInsets.only(bottom: 12),
+    padding: const EdgeInsets.all(16),
+    decoration: cardDecoration(),
+    child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Row(children: [
+        Icon(levelIcon(i.level), size: 18, color: c),
+        const SizedBox(width: 8),
+        Expanded(
+            child: Text(i.title,
+                style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 15))),
+        Text(i.value, style: TextStyle(color: c, fontWeight: FontWeight.w700)),
+      ]),
+      const SizedBox(height: 8),
+      Text(i.detail, style: const TextStyle(color: dim, fontSize: 13, height: 1.4)),
+    ]),
+  );
+}
+
+class HealthPage extends StatelessWidget {
+  const HealthPage({super.key, required this.bms});
+  final DalyClient bms;
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+          title: const Text('Battery health'), backgroundColor: Colors.transparent),
+      body: Container(
+        decoration: pageGradient,
+        child: ListenableBuilder(
+          listenable: bms,
+          builder: (context, _) {
+            final items = buildHealth(bms);
+            final worst = overallLevel(items);
+            final c = levelColor(worst);
+            final flagged = items
+                .where((i) => i.level == HLevel.watch || i.level == HLevel.bad)
+                .length;
+            return ListView(
+              padding: const EdgeInsets.fromLTRB(20, 8, 20, 40),
+              children: [
+                Container(
+                  padding: const EdgeInsets.all(20),
+                  margin: const EdgeInsets.only(bottom: 16),
+                  decoration: BoxDecoration(
+                      color: c.withOpacity(0.12),
+                      borderRadius: BorderRadius.circular(20),
+                      border: Border.all(color: c.withOpacity(0.4))),
+                  child: Row(children: [
+                    Icon(levelIcon(worst), color: c, size: 40),
+                    const SizedBox(width: 16),
+                    Expanded(
+                      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                        Text(verdictText(worst),
+                            style: TextStyle(
+                                fontSize: 24, fontWeight: FontWeight.w800, color: c)),
+                        const SizedBox(height: 4),
+                        Text(
+                            flagged == 0
+                                ? 'Nothing flagged right now.'
+                                : '$flagged thing${flagged == 1 ? '' : 's'} to look at below.',
+                            style: const TextStyle(color: dim)),
+                      ]),
+                    ),
+                  ]),
+                ),
+                for (final i in items) healthTile(i),
+                const SizedBox(height: 4),
+                const Text(
+                    'This is a guide based on what the battery reports, not a lab test. For a true capacity check, fully charge the battery, then run it down at a steady load and compare the Ah delivered with the rated capacity. If a problem keeps showing up, contact Giant Lithium.',
+                    style: TextStyle(color: dim, fontSize: 12, height: 1.4)),
               ],
             );
           },
