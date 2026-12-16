@@ -1,19 +1,24 @@
 import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' show FontFeature;
+import 'package:flutter/services.dart';
+import 'package:wakelock_plus/wakelock_plus.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'daly.dart';
 
-const bg = Color(0xFF0E1A1F);
-const surface = Color(0xFF16262D);
-const ink = Color(0xFFE8F1EE);
-const dim = Color(0xFF8CA5A8);
-const chargeC = Color(0xFF5BE3A0);
-const drawC = Color(0xFFFFB547);
-const lowC = Color(0xFFFF6B5B);
+const bg = Color(0xFF0A0F24);
+const surface = Color(0xFF161E40);
+const ink = Color(0xFFF2F5FF);
+const dim = Color(0xFF8F9BC4);
+const chargeC = Color(0xFF3DF2B0);
+const drawC = Color(0xFFFFA24A);
+const lowC = Color(0xFFFF5C7A);
+const voltC = Color(0xFF5EC8FF);
+const powerC = Color(0xFFB79CFF);
+const tempC = Color(0xFFFF9F7A);
 
 void main() => runApp(const GiantBmsApp());
 
@@ -156,6 +161,63 @@ BoxDecoration cardDecoration() => BoxDecoration(
 
 const tabular = [FontFeature.tabularFigures()];
 
+const pageGradient = BoxDecoration(
+  gradient: LinearGradient(
+      begin: Alignment.topCenter,
+      end: Alignment.bottomCenter,
+      colors: [Color(0xFF090E22), Color(0xFF121C42)]),
+);
+
+String fmtHours(double h) {
+  if (h >= 100) return '99+ h';
+  final mins = (h * 60).round();
+  final hh = mins ~/ 60, mm = mins % 60;
+  return hh > 0 ? '$hh h $mm min' : '$mm min';
+}
+
+/// Everything derived from the battery data that the screens need.
+class _View {
+  _View(this.b) {
+    final avg = b.avgCurrent ?? 0;
+    charging = avg > 0.3;
+    drawing = avg < -0.3;
+    final s = b.soc;
+    color = !b.connected
+        ? dim
+        : (s != null && s <= b.reservePercent)
+            ? lowC
+            : charging
+                ? chargeC
+                : drawC;
+    stateLabel = !b.connected
+        ? 'OFFLINE'
+        : charging
+            ? 'CHARGING'
+            : drawing
+                ? 'DISCHARGING'
+                : 'IDLE';
+    heroLabel = charging ? 'TIME TO FULL' : 'TIME LEFT';
+    final hl = b.hoursToReserve, hf = b.hoursToFull;
+    if (!b.connected) {
+      big = '—';
+      small = b.status;
+    } else if (charging && hf != null) {
+      big = fmtHours(hf);
+      small = 'until fully charged';
+    } else if (drawing && hl != null) {
+      big = hl == 0 ? 'At reserve' : fmtHours(hl);
+      small = 'until ${b.reservePercent.toStringAsFixed(0)}% sleep level';
+    } else {
+      big = s == null ? '…' : 'Idle';
+      small = 'No significant load';
+    }
+  }
+  final DalyClient b;
+  late final bool charging, drawing;
+  late final Color color;
+  late final String stateLabel, heroLabel, big, small;
+}
+
 class Dashboard extends StatefulWidget {
   const Dashboard({super.key, required this.device});
   final BluetoothDevice device;
@@ -165,47 +227,81 @@ class Dashboard extends StatefulWidget {
 
 class _DashboardState extends State<Dashboard> {
   late final DalyClient bms;
+  bool car = false;
+  Timer? _saveTimer;
 
   @override
   void initState() {
     super.initState();
     bms = DalyClient(widget.device);
     _loadPrefs().then((_) => bms.start());
+    _saveTimer = Timer.periodic(const Duration(minutes: 2), (_) => _saveLog());
   }
 
   Future<void> _loadPrefs() async {
     final p = await SharedPreferences.getInstance();
     bms.reservePercent = p.getDouble('reserve') ?? 20;
     bms.capacityOverrideAh = p.getDouble('capacity') ?? 0;
+    bms.alertPercent = p.getDouble('alert') ?? 30;
+    bms.loadLog(p.getString('log') ?? '');
+  }
+
+  Future<void> _saveLog() async {
+    try {
+      final p = await SharedPreferences.getInstance();
+      await p.setString('log', bms.encodeLog());
+    } catch (_) {}
   }
 
   @override
   void dispose() {
+    _saveTimer?.cancel();
+    _saveLog();
+    WakelockPlus.disable();
     bms.shutdown();
     super.dispose();
   }
 
+  void _toggleCar() {
+    setState(() => car = !car);
+    if (car) {
+      WakelockPlus.enable();
+    } else {
+      WakelockPlus.disable();
+    }
+  }
+
   Future<void> _settings() async {
     final reserve = TextEditingController(text: bms.reservePercent.toStringAsFixed(0));
+    final alert = TextEditingController(text: bms.alertPercent.toStringAsFixed(0));
     final cap = TextEditingController(
         text: bms.capacityOverrideAh > 0 ? bms.capacityOverrideAh.toStringAsFixed(0) : '');
+    final est = bms.ratedAh == null ? '?' : bms.ratedAh!.toStringAsFixed(0);
     final ok = await showDialog<bool>(
       context: context,
       builder: (c) => AlertDialog(
-        backgroundColor: const Color(0xFF16262D),
-        title: const Text('Time-left settings'),
-        content: Column(mainAxisSize: MainAxisSize.min, children: [
-          TextField(
-              controller: reserve,
-              keyboardType: TextInputType.number,
-              decoration: const InputDecoration(labelText: 'Sleep level (%)')),
-          TextField(
-              controller: cap,
-              keyboardType: TextInputType.number,
-              decoration: const InputDecoration(
-                  labelText: 'Battery capacity (Ah)',
-                  helperText: 'Leave empty to estimate automatically')),
-        ]),
+        backgroundColor: surface,
+        title: const Text('Settings'),
+        content: SingleChildScrollView(
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            TextField(
+                controller: reserve,
+                keyboardType: TextInputType.number,
+                decoration: const InputDecoration(labelText: 'Sleep level (%)')),
+            TextField(
+                controller: alert,
+                keyboardType: TextInputType.number,
+                decoration: const InputDecoration(
+                    labelText: 'Low-charge alert (%)',
+                    helperText: 'Vibrates and shows a warning. 0 = off')),
+            TextField(
+                controller: cap,
+                keyboardType: TextInputType.number,
+                decoration: InputDecoration(
+                    labelText: 'Battery capacity (Ah)',
+                    helperText: 'Leave empty to estimate (now about $est Ah)')),
+          ]),
+        ),
         actions: [
           TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Cancel')),
           TextButton(onPressed: () => Navigator.pop(c, true), child: const Text('Save')),
@@ -215,18 +311,13 @@ class _DashboardState extends State<Dashboard> {
     if (ok == true) {
       final p = await SharedPreferences.getInstance();
       bms.reservePercent = (double.tryParse(reserve.text) ?? 20).clamp(0, 90).toDouble();
+      bms.alertPercent = (double.tryParse(alert.text) ?? 30).clamp(0, 90).toDouble();
       bms.capacityOverrideAh = double.tryParse(cap.text) ?? 0;
       await p.setDouble('reserve', bms.reservePercent);
+      await p.setDouble('alert', bms.alertPercent);
       await p.setDouble('capacity', bms.capacityOverrideAh);
       setState(() {});
     }
-  }
-
-  String _fmtHours(double h) {
-    if (h >= 100) return '99+ h';
-    final mins = (h * 60).round();
-    final hh = mins ~/ 60, mm = mins % 60;
-    return hh > 0 ? '$hh h $mm min' : '$mm min';
   }
 
   @override
@@ -257,57 +348,147 @@ class _DashboardState extends State<Dashboard> {
             ],
           ),
         ),
-        actions: [IconButton(icon: const Icon(Icons.tune), onPressed: _settings)],
+        actions: [
+          IconButton(
+              tooltip: 'History',
+              icon: const Icon(Icons.insights),
+              onPressed: () => Navigator.push(context,
+                  MaterialPageRoute(builder: (_) => HistoryPage(bms: bms)))),
+          IconButton(
+              tooltip: 'Car mode',
+              icon: Icon(car ? Icons.close : Icons.directions_car),
+              onPressed: _toggleCar),
+          IconButton(icon: const Icon(Icons.tune), onPressed: _settings),
+        ],
       ),
       body: Container(
-        decoration: const BoxDecoration(
-          gradient: LinearGradient(
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-              colors: [Color(0xFF0B1519), Color(0xFF11282E)]),
+        decoration: pageGradient,
+        child: ListenableBuilder(
+          listenable: bms,
+          builder: (context, _) => car ? _carBody() : _body(context),
         ),
-        child: ListenableBuilder(listenable: bms, builder: _body),
       ),
     );
   }
 
-  Widget _body(BuildContext context, Widget? _) {
-    final soc = bms.soc, cur = bms.current, v = bms.voltage;
-    final charging = (bms.avgCurrent ?? 0) > 0.3;
-    final drawing = (bms.avgCurrent ?? 0) < -0.3;
-    final Color color = !bms.connected
-        ? dim
-        : (soc != null && soc <= bms.reservePercent)
-            ? lowC
-            : charging
-                ? chargeC
-                : drawC;
-    final hrsLeft = bms.hoursToReserve, hrsFull = bms.hoursToFull;
+  Widget _banner(IconData icon, String text, Color c) => Container(
+        margin: const EdgeInsets.only(bottom: 12),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+        decoration: BoxDecoration(
+            color: c.withOpacity(0.14),
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: c.withOpacity(0.45))),
+        child: Row(children: [
+          Icon(icon, color: c, size: 20),
+          const SizedBox(width: 10),
+          Expanded(child: Text(text, style: const TextStyle(color: ink, fontSize: 14))),
+        ]),
+      );
 
-    String stateLabel = !bms.connected
-        ? 'OFFLINE'
-        : charging
-            ? 'CHARGING'
-            : drawing
-                ? 'DISCHARGING'
-                : 'IDLE';
-    String heroLabel = charging ? 'TIME TO FULL' : 'TIME LEFT';
-    String big, small;
-    if (!bms.connected) {
-      big = '—';
-      small = bms.status;
-    } else if (charging && hrsFull != null) {
-      big = _fmtHours(hrsFull);
-      small = 'until fully charged';
-    } else if (drawing && hrsLeft != null) {
-      big = hrsLeft == 0 ? 'At reserve' : _fmtHours(hrsLeft);
-      small = 'until ${bms.reservePercent.toStringAsFixed(0)}% sleep level';
-    } else {
-      big = soc == null ? '…' : 'Idle';
-      small = 'No significant load';
+  Widget _bigStat(String label, String value, Color c) => Expanded(
+        child: Column(children: [
+          FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Text(value,
+                  style: TextStyle(
+                      fontSize: 42,
+                      fontWeight: FontWeight.w800,
+                      color: c,
+                      fontFeatures: tabular))),
+          const SizedBox(height: 2),
+          Text(label,
+              style: const TextStyle(color: dim, fontSize: 12, letterSpacing: 2)),
+        ]),
+      );
+
+  Widget _carBody() {
+    final vw = _View(bms);
+    final soc = bms.soc, v = bms.voltage, cur = bms.current;
+    return SafeArea(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 20),
+        child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+          if (bms.alertActive)
+            _banner(Icons.battery_alert,
+                'Charge is below ${bms.alertPercent.toStringAsFixed(0)}%', lowC),
+          if (bms.hasAlarm)
+            _banner(Icons.warning_amber_rounded, bms.activeAlarms.join(', '), lowC),
+          Text(vw.stateLabel,
+              style: TextStyle(
+                  color: vw.color,
+                  fontSize: 16,
+                  letterSpacing: 3,
+                  fontWeight: FontWeight.w700)),
+          FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Text(soc == null ? '--%' : '${soc.toStringAsFixed(0)}%',
+                style: TextStyle(
+                    fontSize: 170,
+                    fontWeight: FontWeight.w800,
+                    height: 1.05,
+                    color: vw.color,
+                    fontFeatures: tabular)),
+          ),
+          const SizedBox(height: 8),
+          Text(vw.heroLabel,
+              style: const TextStyle(color: dim, fontSize: 14, letterSpacing: 3)),
+          FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Text(vw.big,
+                style: const TextStyle(
+                    fontSize: 64, fontWeight: FontWeight.w800, color: ink)),
+          ),
+          Text(vw.small, style: const TextStyle(color: dim, fontSize: 16)),
+          const SizedBox(height: 36),
+          Row(children: [
+            _bigStat('VOLTS', v == null ? '--' : v.toStringAsFixed(1), voltC),
+            _bigStat(
+                'AMPS',
+                cur == null ? '--' : cur.toStringAsFixed(1),
+                vw.charging ? chargeC : vw.drawing ? drawC : ink),
+            _bigStat('WATTS',
+                (v != null && cur != null) ? (v * cur).abs().toStringAsFixed(0) : '--', powerC),
+          ]),
+        ]),
+      ),
+    );
+  }
+
+  Widget _statusCard() {
+    final chips = <Widget>[
+      bms.hasAlarm
+          ? _Chip(Icons.warning_amber_rounded,
+              'Protection: ${bms.activeAlarms.join(', ')}', lowC)
+          : const _Chip(Icons.verified_user_outlined, 'No alarms', chargeC),
+    ];
+    if (bms.chargeMos != null) {
+      final on = bms.chargeMos == 1;
+      chips.add(_Chip(Icons.input, 'Charge ${on ? 'on' : 'off'}', on ? chargeC : lowC));
     }
+    if (bms.dischargeMos != null) {
+      final on = bms.dischargeMos == 1;
+      chips.add(_Chip(Icons.output, 'Discharge ${on ? 'on' : 'off'}', on ? chargeC : lowC));
+    }
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: cardDecoration(),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        const Row(children: [
+          Icon(Icons.shield_outlined, size: 16, color: dim),
+          SizedBox(width: 8),
+          Text('Status', style: TextStyle(color: dim, fontSize: 13)),
+        ]),
+        const SizedBox(height: 12),
+        Wrap(spacing: 8, runSpacing: 8, children: chips),
+      ]),
+    );
+  }
 
-    final temp = bms.temps.isEmpty ? null : bms.temps.reduce(math.max);
+  Widget _body(BuildContext context) {
+    final vw = _View(bms);
+    final soc = bms.soc, cur = bms.current, v = bms.voltage;
+    final color = vw.color;
+    final temps = bms.temps;
     final curColor = cur == null
         ? ink
         : cur > 0.3
@@ -329,6 +510,12 @@ class _DashboardState extends State<Dashboard> {
               TextButton(onPressed: bms.start, child: const Text('Reconnect')),
             ]),
           ),
+        if (bms.alertActive)
+          _banner(Icons.battery_alert,
+              'Charge is below ${bms.alertPercent.toStringAsFixed(0)}%', lowC),
+        if (bms.hasAlarm)
+          _banner(Icons.warning_amber_rounded,
+              'Protection: ${bms.activeAlarms.join(', ')}', lowC),
         Center(
           child: SizedBox(
             width: 280,
@@ -345,7 +532,7 @@ class _DashboardState extends State<Dashboard> {
                       soc: val, reserve: bms.reservePercent, color: col ?? color),
                   child: Center(
                     child: Column(mainAxisSize: MainAxisSize.min, children: [
-                      Text(stateLabel,
+                      Text(vw.stateLabel,
                           style: TextStyle(
                               color: col ?? color,
                               fontSize: 12,
@@ -387,7 +574,7 @@ class _DashboardState extends State<Dashboard> {
         ),
         const SizedBox(height: 22),
         Center(
-          child: Text(heroLabel,
+          child: Text(vw.heroLabel,
               style: const TextStyle(
                   color: dim,
                   fontSize: 12,
@@ -395,7 +582,7 @@ class _DashboardState extends State<Dashboard> {
                   fontWeight: FontWeight.w600)),
         ),
         const SizedBox(height: 6),
-        Text(big,
+        Text(vw.big,
             textAlign: TextAlign.center,
             style: TextStyle(
                 fontSize: 42,
@@ -403,12 +590,13 @@ class _DashboardState extends State<Dashboard> {
                 color: color,
                 letterSpacing: -0.5)),
         const SizedBox(height: 2),
-        Text(small, textAlign: TextAlign.center, style: const TextStyle(color: dim)),
+        Text(vw.small, textAlign: TextAlign.center, style: const TextStyle(color: dim)),
         const SizedBox(height: 28),
         Row(children: [
           Expanded(
               child: _Tile(
                   icon: Icons.electric_bolt,
+                  accent: voltC,
                   label: 'Voltage',
                   value: v == null ? '--' : v.toStringAsFixed(1),
                   unit: 'V')),
@@ -433,6 +621,7 @@ class _DashboardState extends State<Dashboard> {
           Expanded(
               child: _Tile(
                   icon: Icons.flash_on,
+                  accent: powerC,
                   label: 'Power',
                   value: (v != null && cur != null)
                       ? (v * cur).abs().toStringAsFixed(0)
@@ -442,10 +631,35 @@ class _DashboardState extends State<Dashboard> {
           Expanded(
               child: _Tile(
                   icon: Icons.thermostat,
-                  label: 'Temperature',
-                  value: temp == null ? '--' : temp.toStringAsFixed(0),
+                  accent: tempC,
+                  label: temps.length > 1 ? 'Temp 1 / 2' : 'Temperature',
+                  value: temps.isEmpty
+                      ? '--'
+                      : temps.map((t) => t.toStringAsFixed(0)).join(' / '),
                   unit: '°C')),
         ]),
+        const SizedBox(height: 12),
+        Row(children: [
+          Expanded(
+              child: _Tile(
+                  icon: Icons.battery_charging_full,
+                  accent: chargeC,
+                  label: 'Energy left',
+                  value: (bms.remainingAh != null && v != null)
+                      ? (bms.remainingAh! * v).toStringAsFixed(0)
+                      : '--',
+                  unit: 'Wh')),
+          const SizedBox(width: 12),
+          Expanded(
+              child: _Tile(
+                  icon: Icons.autorenew,
+                  accent: dim,
+                  label: 'Cycles',
+                  value: bms.cycles?.toString() ?? '--',
+                  unit: '')),
+        ]),
+        const SizedBox(height: 12),
+        _statusCard(),
         if (bms.cells.isNotEmpty) ...[
           const SizedBox(height: 12),
           _cellsCard(color),
@@ -455,18 +669,7 @@ class _DashboardState extends State<Dashboard> {
           _sparkCard(color),
         ],
         const SizedBox(height: 12),
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-          decoration: cardDecoration(),
-          child: Row(children: [
-            const Icon(Icons.autorenew, size: 16, color: dim),
-            const SizedBox(width: 8),
-            const Text('Charge cycles', style: TextStyle(color: dim, fontSize: 13)),
-            const Spacer(),
-            Text(bms.cycles?.toString() ?? '--',
-                style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700)),
-          ]),
-        ),
+        _sessionCard(),
         const SizedBox(height: 8),
         Theme(
           data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
@@ -477,7 +680,7 @@ class _DashboardState extends State<Dashboard> {
               Align(
                 alignment: Alignment.centerLeft,
                 child: Text(
-                    '${bms.status} · sent ${bms.txCount} · received ${bms.rxCount}${bms.lastError.isEmpty ? '' : '\nError: ${bms.lastError}'}',
+                    '${bms.status} · sent ${bms.txCount} · received ${bms.rxCount}${bms.lastError.isEmpty ? '' : '\nError: ${bms.lastError}'}\nAlarm bytes: ${bms.alarmBytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join(' ')}\nBlock 2 words: ${bms.block2.map((w) => w.toRadixString(16)).join(' ')}',
                     style: const TextStyle(color: dim, fontSize: 12)),
               ),
               const SizedBox(height: 6),
@@ -541,6 +744,38 @@ class _DashboardState extends State<Dashboard> {
     );
   }
 
+  Widget _sessionCard() {
+    Widget stat(String label, String value, Color c) => Expanded(
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text(value,
+                style: TextStyle(
+                    fontSize: 20,
+                    fontWeight: FontWeight.w700,
+                    color: c,
+                    fontFeatures: tabular)),
+            const SizedBox(height: 2),
+            Text(label, style: const TextStyle(color: dim, fontSize: 12)),
+          ]),
+        );
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: cardDecoration(),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        const Row(children: [
+          Icon(Icons.timelapse, size: 16, color: dim),
+          SizedBox(width: 8),
+          Text('Since you opened the app', style: TextStyle(color: dim, fontSize: 13)),
+        ]),
+        const SizedBox(height: 14),
+        Row(children: [
+          stat('Used', '${bms.sessionAhOut.toStringAsFixed(2)} Ah', drawC),
+          stat('Charged', '${bms.sessionAhIn.toStringAsFixed(2)} Ah', chargeC),
+          stat('Peak draw', '${bms.peakDraw.toStringAsFixed(1)} A', ink),
+        ]),
+      ]),
+    );
+  }
+
   Widget _sparkCard(Color accent) {
     final data = bms.currentHistory;
     final mins = (data.length / 60).clamp(0.1, 10.0).toDouble();
@@ -567,6 +802,209 @@ class _DashboardState extends State<Dashboard> {
   }
 }
 
+// ───────────────────────── History ─────────────────────────
+
+String _hm(int t) {
+  final d = DateTime.fromMillisecondsSinceEpoch(t * 1000);
+  return '${d.month}/${d.day} ${d.hour.toString().padLeft(2, '0')}:${d.minute.toString().padLeft(2, '0')}';
+}
+
+class HistoryPage extends StatefulWidget {
+  const HistoryPage({super.key, required this.bms});
+  final DalyClient bms;
+  @override
+  State<HistoryPage> createState() => _HistoryPageState();
+}
+
+class _HistoryPageState extends State<HistoryPage> {
+  int hours = 6;
+
+  Widget _chartCard(String title, String value, CustomPainter painter) => Container(
+        margin: const EdgeInsets.only(bottom: 12),
+        padding: const EdgeInsets.all(16),
+        decoration: cardDecoration(),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Row(children: [
+            Text(title, style: const TextStyle(color: dim, fontSize: 13)),
+            const Spacer(),
+            Text(value, style: const TextStyle(fontWeight: FontWeight.w700)),
+          ]),
+          const SizedBox(height: 12),
+          SizedBox(height: 90, width: double.infinity, child: CustomPaint(painter: painter)),
+        ]),
+      );
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('History'), backgroundColor: Colors.transparent),
+      body: Container(
+        decoration: pageGradient,
+        child: ListenableBuilder(
+          listenable: widget.bms,
+          builder: (context, _) {
+            final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+            final all = widget.bms.log;
+            final rows = hours == 0
+                ? List<LogRow>.from(all)
+                : all.where((r) => r.t >= now - hours * 3600).toList();
+            return ListView(
+              padding: const EdgeInsets.fromLTRB(20, 8, 20, 40),
+              children: [
+                Wrap(spacing: 8, children: [
+                  for (final h in [1, 6, 24, 0])
+                    ChoiceChip(
+                      label: Text(h == 0 ? 'All' : '$h h'),
+                      selected: hours == h,
+                      onSelected: (_) => setState(() => hours = h),
+                    ),
+                ]),
+                const SizedBox(height: 16),
+                if (rows.length < 2)
+                  const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 24),
+                    child: Text(
+                        'Not enough data yet. The app records a point every 30 seconds while it is open and connected.',
+                        style: TextStyle(color: dim)),
+                  )
+                else ...[
+                  Text('${rows.length} points · ${_hm(rows.first.t)} to ${_hm(rows.last.t)}',
+                      style: const TextStyle(color: dim, fontSize: 12)),
+                  const SizedBox(height: 12),
+                  _chartCard(
+                      'Charge',
+                      '${rows.last.soc.toStringAsFixed(0)} %',
+                      _LinePainter(rows.map((r) => r.soc).toList(), chargeC,
+                          minV: 0, maxV: 100)),
+                  _chartCard(
+                      'Voltage',
+                      '${rows.last.v.toStringAsFixed(1)} V',
+                      _LinePainter(rows.map((r) => r.v).toList(), voltC)),
+                  _chartCard(
+                      'Current',
+                      '${rows.last.a.toStringAsFixed(1)} A',
+                      _LinePainter(rows.map((r) => r.a).toList(), drawC)),
+                  _chartCard(
+                      'Temperature',
+                      '${rows.last.temp.toStringAsFixed(0)} °C',
+                      _LinePainter(rows.map((r) => r.temp).toList(), tempC)),
+                ],
+                const SizedBox(height: 12),
+                Row(children: [
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      icon: const Icon(Icons.copy),
+                      label: const Text('Copy CSV'),
+                      onPressed: () async {
+                        await Clipboard.setData(
+                            ClipboardData(text: widget.bms.csv(hours)));
+                        if (!context.mounted) return;
+                        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+                            content: Text('Copied. Paste it into a note or email.')));
+                      },
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      icon: const Icon(Icons.delete_outline),
+                      label: const Text('Clear log'),
+                      onPressed: () async {
+                        final ok = await showDialog<bool>(
+                          context: context,
+                          builder: (c) => AlertDialog(
+                            backgroundColor: surface,
+                            title: const Text('Clear the whole log?'),
+                            actions: [
+                              TextButton(
+                                  onPressed: () => Navigator.pop(c, false),
+                                  child: const Text('Cancel')),
+                              TextButton(
+                                  onPressed: () => Navigator.pop(c, true),
+                                  child: const Text('Clear')),
+                            ],
+                          ),
+                        );
+                        if (ok == true) {
+                          widget.bms.log.clear();
+                          setState(() {});
+                        }
+                      },
+                    ),
+                  ),
+                ]),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+  }
+}
+
+class _Chip extends StatelessWidget {
+  const _Chip(this.icon, this.text, this.color);
+  final IconData icon;
+  final String text;
+  final Color color;
+  @override
+  Widget build(BuildContext context) => Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+        decoration: BoxDecoration(
+            color: color.withOpacity(0.12),
+            borderRadius: BorderRadius.circular(20),
+            border: Border.all(color: color.withOpacity(0.35))),
+        child: Row(mainAxisSize: MainAxisSize.min, children: [
+          Icon(icon, size: 14, color: color),
+          const SizedBox(width: 6),
+          Flexible(child: Text(text, style: TextStyle(color: color, fontSize: 13))),
+        ]),
+      );
+}
+
+class _LinePainter extends CustomPainter {
+  _LinePainter(this.data, this.color, {this.minV, this.maxV});
+  final List<double> data;
+  final Color color;
+  final double? minV, maxV;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (data.length < 2) return;
+    final lo = minV ?? data.reduce(math.min);
+    var hi = maxV ?? data.reduce(math.max);
+    if (hi - lo < 0.5) hi = lo + 0.5;
+    double y(double v) => size.height - 4 - ((v - lo) / (hi - lo)) * (size.height - 8);
+    final dx = size.width / (data.length - 1);
+    final path = Path()..moveTo(0, y(data[0]));
+    for (var i = 1; i < data.length; i++) {
+      path.lineTo(i * dx, y(data[i]));
+    }
+    final fill = Path.from(path)
+      ..lineTo(size.width, size.height)
+      ..lineTo(0, size.height)
+      ..close();
+    canvas.drawPath(
+        fill,
+        Paint()
+          ..shader = LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [color.withOpacity(0.25), color.withOpacity(0.0)],
+          ).createShader(Offset.zero & size));
+    canvas.drawPath(
+        path,
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 2
+          ..strokeJoin = StrokeJoin.round
+          ..color = color);
+  }
+
+  @override
+  bool shouldRepaint(_LinePainter o) => true;
+}
+
 class _Tile extends StatelessWidget {
   const _Tile({
     required this.icon,
@@ -585,8 +1023,15 @@ class _Tile extends StatelessWidget {
         decoration: cardDecoration(),
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           Row(children: [
-            Icon(icon, size: 16, color: accent),
-            const SizedBox(width: 6),
+            Container(
+              width: 28,
+              height: 28,
+              decoration: BoxDecoration(
+                  color: accent.withOpacity(0.15),
+                  borderRadius: BorderRadius.circular(9)),
+              child: Icon(icon, size: 16, color: accent),
+            ),
+            const SizedBox(width: 8),
             Flexible(
                 child: Text(label,
                     overflow: TextOverflow.ellipsis,
@@ -610,6 +1055,11 @@ class _Tile extends StatelessWidget {
       );
 }
 
+Color _shift(Color c, double deg) {
+  final h = HSLColor.fromColor(c);
+  return h.withHue((h.hue + deg) % 360).toColor();
+}
+
 class _RingPainter extends CustomPainter {
   _RingPainter({required this.soc, required this.reserve, required this.color});
   final double soc, reserve;
@@ -621,6 +1071,17 @@ class _RingPainter extends CustomPainter {
     final rect = Rect.fromLTWH(
         stroke / 2 + 10, stroke / 2 + 10, size.width - stroke - 20, size.height - stroke - 20);
     const start = -math.pi / 2;
+    final c = rect.center;
+    final r = rect.width / 2;
+
+    // soft inner glow
+    canvas.drawCircle(
+        c,
+        r - stroke,
+        Paint()
+          ..shader = RadialGradient(
+            colors: [color.withOpacity(0.18), color.withOpacity(0.0)],
+          ).createShader(Rect.fromCircle(center: c, radius: r - stroke)));
 
     // track
     canvas.drawArc(
@@ -658,12 +1119,12 @@ class _RingPainter extends CustomPainter {
             ..style = PaintingStyle.stroke
             ..strokeWidth = stroke + 8
             ..strokeCap = StrokeCap.round
-            ..color = color.withOpacity(0.30)
+            ..color = color.withOpacity(0.32)
             ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 16));
       final shader = SweepGradient(
         startAngle: 0,
         endAngle: sweep,
-        colors: [color.withOpacity(0.45), color],
+        colors: [_shift(color, -38), color],
         transform: const GradientRotation(start),
       ).createShader(rect);
       canvas.drawArc(
@@ -676,12 +1137,15 @@ class _RingPainter extends CustomPainter {
             ..strokeWidth = stroke
             ..strokeCap = StrokeCap.round
             ..shader = shader);
+      if (frac < 0.995) {
+        final e = start + sweep;
+        canvas.drawCircle(c + Offset(math.cos(e), math.sin(e)) * r, 4.5,
+            Paint()..color = Colors.white.withOpacity(0.95));
+      }
     }
 
     // tick at the sleep level
     final a = start + reserveSweep;
-    final c = rect.center;
-    final r = rect.width / 2;
     final dir = Offset(math.cos(a), math.sin(a));
     canvas.drawLine(
         c + dir * (r - stroke / 2 - 5),

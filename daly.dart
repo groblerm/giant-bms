@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:math' as math;
+import 'package:flutter/services.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 
@@ -36,6 +38,21 @@ class DalyClient extends ChangeNotifier {
   List<double> cells = []; // volts
   List<double> temps = []; // deg C
   int? cycles;
+  double sessionAhOut = 0, sessionAhIn = 0, peakDraw = 0;
+  DateTime? _lastTick;
+
+  // alerts and alarms
+  double alertPercent = 30; // 0 = off
+  bool alertActive = false;
+  DateTime? _lastAlert;
+  bool _hadAlarm = false;
+  List<int> alarmBytes = []; // 8 bytes of protection flags
+  List<int> block2 = []; // raw 16-bit words of the second data block
+  int _pollN = 0;
+
+  // history log (one row every 30 s)
+  final List<LogRow> log = [];
+  int _lastLogSec = 0;
   final List<double> currentHistory = []; // ~1 per second, last 10 min
   int txCount = 0, rxCount = 0;
   String lastError = '';
@@ -103,7 +120,12 @@ class DalyClient extends ChangeNotifier {
     if (!connected || _tx == null || _polling) return;
     _polling = true;
     try {
-      await _tx!.write(_modbusRead(0x0000, 0x003E));
+      _pollN++;
+      if (_pollN % 5 == 0) {
+        await _tx!.write(_modbusRead(0x003E, 0x0009));
+      } else {
+        await _tx!.write(_modbusRead(0x0000, 0x003E));
+      }
       txCount++;
       if (!_useRead && rxCount == 0 && txCount > 3) _useRead = true;
       if (_useRead) {
@@ -186,11 +208,29 @@ class DalyClient extends ChangeNotifier {
   }
 
   void _handleModbus(List<int> p) {
+    if (p.length == 18) {
+      _handleBlock2(p);
+      return;
+    }
     if (p.length < 100) return;
+    if (p.length >= 124) alarmBytes = p.sublist(116, 124);
     int u16(int i) => (p[i] << 8) | p[i + 1];
     voltage = u16(80) / 10.0;
     current = (u16(82) - 30000) / 10.0;
     soc = u16(84) / 10.0;
+    final nowT = DateTime.now();
+    if (_lastTick != null) {
+      final dtH = nowT.difference(_lastTick!).inMilliseconds / 3600000.0;
+      if (dtH < 0.002) {
+        if (current! < 0) {
+          sessionAhOut += -current! * dtH;
+        } else {
+          sessionAhIn += current! * dtH;
+        }
+      }
+    }
+    _lastTick = nowT;
+    if (-current! > peakDraw) peakDraw = -current!;
     final rem = u16(96) / 10.0;
     if (soc! > 5 && rem > 0 && rem / (soc! / 100) < 1000) remainingAh = rem;
     final nCells = u16(98).clamp(0, 32).toInt();
@@ -202,6 +242,32 @@ class DalyClient extends ChangeNotifier {
     cycles = u16(102);
     currentHistory.add(current!);
     if (currentHistory.length > 600) currentHistory.removeAt(0);
+
+    // history log
+    final nowSec = nowT.millisecondsSinceEpoch ~/ 1000;
+    if (nowSec - _lastLogSec >= 30) {
+      _lastLogSec = nowSec;
+      log.add(LogRow(nowSec, soc!, voltage!, current!,
+          temps.isEmpty ? 0 : temps.reduce(math.max)));
+      if (log.length > 10000) log.removeRange(0, log.length - 10000);
+    }
+
+    // low-charge alert
+    if (alertPercent > 0 && soc! <= alertPercent) {
+      alertActive = true;
+      if (_lastAlert == null ||
+          nowT.difference(_lastAlert!) > const Duration(minutes: 5)) {
+        _lastAlert = nowT;
+        HapticFeedback.vibrate();
+        Future.delayed(const Duration(milliseconds: 600), HapticFeedback.vibrate);
+      }
+    } else if (soc! > alertPercent + 2) {
+      alertActive = false;
+      _lastAlert = null;
+    }
+    final alarmNow = hasAlarm;
+    if (alarmNow && !_hadAlarm) HapticFeedback.vibrate();
+    _hadAlarm = alarmNow;
     _samples.add(_Sample(DateTime.now(), current!));
     final cutoff = DateTime.now().subtract(const Duration(seconds: 45));
     _samples.removeWhere((s) => s.t.isBefore(cutoff));
@@ -226,6 +292,76 @@ class DalyClient extends ChangeNotifier {
         break;
     }
     _notify();
+  }
+
+  void _handleBlock2(List<int> p) {
+    final words = [for (var i = 0; i < 9; i++) (p[i * 2] << 8) | p[i * 2 + 1]];
+    block2 = words;
+    // Tentative: first two words look like charge / discharge switch states.
+    chargeMos = words[0] <= 1 ? words[0] : null;
+    dischargeMos = words[1] <= 1 ? words[1] : null;
+  }
+
+  bool get hasAlarm => alarmBytes.any((b) => b != 0);
+
+  static const _alarmTable = <List<String>>[
+    ['Cell voltage high (warning)', 'Cell voltage high', 'Cell voltage low (warning)', 'Cell voltage low', 'Pack voltage high (warning)', 'Pack voltage high', 'Pack voltage low (warning)', 'Pack voltage low'],
+    ['Charge temp high (warning)', 'Charge temp high', 'Charge temp low (warning)', 'Charge temp low', 'Discharge temp high (warning)', 'Discharge temp high', 'Discharge temp low (warning)', 'Discharge temp low'],
+    ['Charge current high (warning)', 'Charge current high', 'Discharge current high (warning)', 'Discharge current high', 'Charge level high (warning)', 'Charge level high', 'Charge level low (warning)', 'Charge level low'],
+    ['Cell imbalance (warning)', 'Cell imbalance', 'Temp difference (warning)', 'Temp difference', '', '', '', ''],
+    ['Charge MOS temp high', 'Discharge MOS temp high', 'Charge MOS sensor fault', 'Discharge MOS sensor fault', 'Charge MOS stuck', 'Discharge MOS stuck', 'Charge MOS open', 'Discharge MOS open'],
+    ['AFE chip fault', 'Cell wire dropped', 'Temp sensor fault', 'EEPROM fault', 'Clock fault', 'Precharge failed', 'Vehicle comm fault', 'Network comm fault'],
+    ['', 'Current sensor fault', 'Pack voltage sensor fault', 'Short circuit protection', 'Low voltage, charging blocked', '', '', ''],
+  ];
+
+  /// Human-readable alarm names (best effort; raw bytes are in Diagnostics).
+  List<String> get activeAlarms {
+    final out = <String>[];
+    for (var i = 0; i < alarmBytes.length && i < _alarmTable.length; i++) {
+      for (var j = 0; j < 8; j++) {
+        if (((alarmBytes[i] >> j) & 1) == 1 && _alarmTable[i][j].isNotEmpty) {
+          out.add(_alarmTable[i][j]);
+        }
+      }
+    }
+    if (out.isEmpty && hasAlarm) {
+      out.add('Alarm code ${alarmBytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join(' ')}');
+    }
+    return out;
+  }
+
+  // ---- history log helpers ----
+  String encodeLog() => log
+      .map((r) =>
+          '${r.t},${r.soc.toStringAsFixed(1)},${r.v.toStringAsFixed(1)},${r.a.toStringAsFixed(1)},${r.temp.toStringAsFixed(0)}')
+      .join(';');
+
+  void loadLog(String s) {
+    log.clear();
+    if (s.isEmpty) return;
+    for (final part in s.split(';')) {
+      final f = part.split(',');
+      if (f.length != 5) continue;
+      final t = int.tryParse(f[0]);
+      final a = double.tryParse(f[1]);
+      final b = double.tryParse(f[2]);
+      final c = double.tryParse(f[3]);
+      final d = double.tryParse(f[4]);
+      if (t == null || a == null || b == null || c == null || d == null) continue;
+      log.add(LogRow(t, a, b, c, d));
+    }
+  }
+
+  String csv(int hours) {
+    final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final b = StringBuffer('time,charge_percent,volts,amps,temp_c\n');
+    for (final r in log) {
+      if (hours == 0 || r.t >= now - hours * 3600) {
+        final time = DateTime.fromMillisecondsSinceEpoch(r.t * 1000).toIso8601String();
+        b.writeln('$time,${r.soc.toStringAsFixed(1)},${r.v.toStringAsFixed(1)},${r.a.toStringAsFixed(1)},${r.temp.toStringAsFixed(0)}');
+      }
+    }
+    return b.toString();
   }
 
   /// Current averaged over the last ~45 s, to keep the estimate steady.
@@ -279,4 +415,10 @@ class _Sample {
   _Sample(this.t, this.a);
   final DateTime t;
   final double a;
+}
+
+class LogRow {
+  LogRow(this.t, this.soc, this.v, this.a, this.temp);
+  final int t; // seconds since epoch
+  final double soc, v, a, temp;
 }

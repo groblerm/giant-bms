@@ -12,6 +12,7 @@ dependencies:
   flutter_blue_plus: ^1.35.0
   permission_handler: ^11.3.1
   shared_preferences: ^2.2.3
+  wakelock_plus: ^1.2.8
 
 dev_dependencies:
   flutter_test:
