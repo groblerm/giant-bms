@@ -347,9 +347,13 @@ class _DashboardState extends State<Dashboard> {
                 _Pill('Discharge ${bms.dischargeMos == null ? '?' : bms.dischargeMos == 1 ? 'on' : 'off'}'),
               ]),
               const SizedBox(height: 16),
+              Text(
+                  'v3 · ${bms.status} · sent ${bms.txCount} · received ${bms.rxCount}${bms.lastError.isEmpty ? '' : '\nError: ${bms.lastError}'}',
+                  style: const TextStyle(color: dim, fontSize: 12)),
               Theme(
                 data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
                 child: ExpansionTile(
+                  initiallyExpanded: true,
                   tilePadding: EdgeInsets.zero,
                   title: const Text('Raw data', style: TextStyle(color: dim, fontSize: 14)),
                   children: [

@@ -33,6 +33,10 @@ class DalyClient extends ChangeNotifier {
   final List<_Sample> _samples = [];
   bool _starting = false;
   bool _disposed = false;
+  int txCount = 0, rxCount = 0;
+  String lastError = '';
+  bool _useRead = false, _polling = false;
+  String? _mode; // 'a5' or 'modbus' once detected
 
   Future<void> start() async {
     if (_starting) return;
@@ -41,6 +45,9 @@ class DalyClient extends ChangeNotifier {
       status = 'Connecting…';
       _notify();
       await device.connect(timeout: const Duration(seconds: 15));
+      try {
+        await device.requestMtu(247);
+      } catch (_) {}
       status = 'Reading services…';
       _notify();
       final services = await device.discoverServices();
@@ -48,9 +55,9 @@ class DalyClient extends ChangeNotifier {
           orElse: () => throw 'Service FFF0 not found on this device');
       _rx = s.characteristics.firstWhere((c) => c.uuid == _rxUuid);
       _tx = s.characteristics.firstWhere((c) => c.uuid == _txUuid);
-      await _rx!.setNotifyValue(true);
       await _rxSub?.cancel();
       _rxSub = _rx!.onValueReceived.listen(_onData);
+      await _rx!.setNotifyValue(true);
       await _connSub?.cancel();
       _connSub = device.connectionState.listen((st) {
         if (st == BluetoothConnectionState.disconnected) {
@@ -89,43 +96,105 @@ class DalyClient extends ChangeNotifier {
   }
 
   Future<void> _poll() async {
-    if (!connected || _tx == null) return;
+    if (!connected || _tx == null || _polling) return;
+    _polling = true;
     try {
-      await _tx!.write(_frame(0x90), withoutResponse: true);
-      await Future.delayed(const Duration(milliseconds: 200));
-      await _tx!.write(_frame(0x93), withoutResponse: true);
+      await _tx!.write(_modbusRead(0x0000, 0x003E));
+      txCount++;
+      if (!_useRead && rxCount == 0 && txCount > 3) _useRead = true;
+      if (_useRead) {
+        await Future.delayed(const Duration(milliseconds: 400));
+        final v = await _rx!.read();
+        _onData(v);
+      }
     } catch (e) {
-      status = 'Write failed: $e';
+      lastError = '$e';
+    } finally {
+      _polling = false;
       _notify();
     }
   }
 
-  void _onData(List<int> data) {
-    _buf.addAll(data);
-    while (true) {
-      final start = _buf.indexOf(0xA5);
-      if (start < 0) {
-        _buf.clear();
-        return;
+  List<int> _modbusRead(int reg, int count) {
+    final f = [0xD2, 0x03, reg >> 8, reg & 0xFF, count >> 8, count & 0xFF];
+    final c = _crc16(f);
+    return [...f, c & 0xFF, c >> 8];
+  }
+
+  int _crc16(List<int> d) {
+    var crc = 0xFFFF;
+    for (final b in d) {
+      crc ^= b;
+      for (var i = 0; i < 8; i++) {
+        crc = (crc & 1) != 0 ? (crc >> 1) ^ 0xA001 : crc >> 1;
       }
-      if (start > 0) _buf.removeRange(0, start);
-      if (_buf.length < 13) return;
-      final frame = _buf.sublist(0, 13);
-      _buf.removeRange(0, 13);
-      var sum = 0;
-      for (var i = 0; i < 12; i++) {
-        sum += frame[i];
-      }
-      if ((sum & 0xFF) != frame[12]) continue; // bad checksum, resync
-      _handle(frame);
     }
+    return crc & 0xFFFF;
+  }
+
+  void _onData(List<int> data) {
+    rxCount++;
+    final hex = data.take(40).map((b) => b.toRadixString(16).padLeft(2, '0')).join(' ');
+    rawLog.insert(0, 'rx(${data.length}) $hex');
+    if (rawLog.length > 12) rawLog.removeLast();
+    _buf.addAll(data);
+    while (_buf.isNotEmpty) {
+      final i = _buf.indexWhere((b) => b == 0xA5 || b == 0xD2);
+      if (i < 0) {
+        _buf.clear();
+        break;
+      }
+      if (i > 0) _buf.removeRange(0, i);
+      if (_buf[0] == 0xA5) {
+        if (_buf.length < 13) break;
+        final frame = _buf.sublist(0, 13);
+        var sum = 0;
+        for (var k = 0; k < 12; k++) {
+          sum += frame[k];
+        }
+        if ((sum & 0xFF) == frame[12]) {
+          _buf.removeRange(0, 13);
+          _mode = 'a5';
+          _handle(frame);
+        } else {
+          _buf.removeAt(0);
+        }
+      } else {
+        if (_buf.length < 3) break;
+        if (_buf[1] != 0x03 || _buf[2] > 200 || _buf[2] == 0) {
+          _buf.removeAt(0);
+          continue;
+        }
+        final total = 3 + _buf[2] + 2;
+        if (_buf.length < total) break;
+        final frame = _buf.sublist(0, total);
+        final crc = _crc16(frame.sublist(0, total - 2));
+        if ((crc & 0xFF) == frame[total - 2] && (crc >> 8) == frame[total - 1]) {
+          _buf.removeRange(0, total);
+          _mode = 'modbus';
+          _handleModbus(frame.sublist(3, total - 2));
+        } else {
+          _buf.removeAt(0);
+        }
+      }
+    }
+    _notify();
+  }
+
+  void _handleModbus(List<int> p) {
+    if (p.length < 100) return;
+    int u16(int i) => (p[i] << 8) | p[i + 1];
+    voltage = u16(80) / 10.0;
+    current = (u16(82) - 30000) / 10.0;
+    soc = u16(84) / 10.0;
+    final rem = u16(96) / 10.0;
+    if (soc! > 5 && rem > 0 && rem / (soc! / 100) < 1000) remainingAh = rem;
+    _samples.add(_Sample(DateTime.now(), current!));
+    final cutoff = DateTime.now().subtract(const Duration(seconds: 45));
+    _samples.removeWhere((s) => s.t.isBefore(cutoff));
   }
 
   void _handle(List<int> f) {
-    final hex = f.map((b) => b.toRadixString(16).padLeft(2, '0')).join(' ');
-    rawLog.insert(0, hex);
-    if (rawLog.length > 12) rawLog.removeLast();
-
     int u16(int i) => (f[i] << 8) | f[i + 1];
     switch (f[2]) {
       case 0x90:
