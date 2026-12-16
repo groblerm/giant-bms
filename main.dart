@@ -630,8 +630,8 @@ class _DashboardState extends State<Dashboard> {
               'Protection: ${bms.activeAlarms.join(', ')}', lowC),
         Center(
           child: SizedBox(
-            width: 280,
-            height: 280,
+            width: 220,
+            height: 220,
             child: TweenAnimationBuilder<double>(
               tween: Tween<double>(end: soc ?? 0),
               duration: const Duration(milliseconds: 900),
@@ -650,7 +650,7 @@ class _DashboardState extends State<Dashboard> {
                               fontSize: 12,
                               letterSpacing: 2.6,
                               fontWeight: FontWeight.w700)),
-                      const SizedBox(height: 6),
+                      const SizedBox(height: 2),
                       Row(
                         mainAxisSize: MainAxisSize.min,
                         crossAxisAlignment: CrossAxisAlignment.baseline,
@@ -658,15 +658,15 @@ class _DashboardState extends State<Dashboard> {
                         children: [
                           Text(soc == null ? '--' : soc.toStringAsFixed(0),
                               style: const TextStyle(
-                                  fontSize: 92,
+                                  fontSize: 68,
                                   fontWeight: FontWeight.w800,
                                   height: 1,
-                                  letterSpacing: -2,
+                                  letterSpacing: -1.5,
                                   fontFeatures: tabular)),
                           const SizedBox(width: 2),
                           const Text('%',
                               style: TextStyle(
-                                  fontSize: 28,
+                                  fontSize: 22,
                                   color: dim,
                                   fontWeight: FontWeight.w600)),
                         ],
@@ -684,7 +684,7 @@ class _DashboardState extends State<Dashboard> {
             ),
           ),
         ),
-        const SizedBox(height: 22),
+        const SizedBox(height: 14),
         Center(
           child: Text(vw.heroLabel,
               style: const TextStyle(
@@ -697,13 +697,13 @@ class _DashboardState extends State<Dashboard> {
         Text(vw.big,
             textAlign: TextAlign.center,
             style: TextStyle(
-                fontSize: 42,
+                fontSize: 34,
                 fontWeight: FontWeight.w800,
                 color: color,
                 letterSpacing: -0.5)),
         const SizedBox(height: 2),
         Text(vw.small, textAlign: TextAlign.center, style: const TextStyle(color: dim)),
-        const SizedBox(height: 28),
+        const SizedBox(height: 16),
         Row(children: [
           Expanded(
               child: _Tile(
@@ -728,7 +728,7 @@ class _DashboardState extends State<Dashboard> {
                   accent: curColor,
                   valueColor: curColor)),
         ]),
-        const SizedBox(height: 12),
+        const SizedBox(height: 10),
         Row(children: [
           Expanded(
               child: _Tile(
@@ -750,7 +750,7 @@ class _DashboardState extends State<Dashboard> {
                       : temps.map((t) => t.toStringAsFixed(0)).join(' / '),
                   unit: '°C')),
         ]),
-        const SizedBox(height: 12),
+        const SizedBox(height: 10),
         Row(children: [
           Expanded(
               child: _Tile(
@@ -770,19 +770,19 @@ class _DashboardState extends State<Dashboard> {
                   value: bms.cycles?.toString() ?? '--',
                   unit: '')),
         ]),
-        const SizedBox(height: 12),
+        const SizedBox(height: 10),
         _healthCard(),
-        const SizedBox(height: 12),
+        const SizedBox(height: 10),
         _statusCard(),
         if (bms.cells.isNotEmpty) ...[
-          const SizedBox(height: 12),
+          const SizedBox(height: 10),
           _cellsCard(color),
         ],
         if (bms.currentHistory.length >= 2) ...[
-          const SizedBox(height: 12),
+          const SizedBox(height: 10),
           _sparkCard(color),
         ],
-        const SizedBox(height: 12),
+        const SizedBox(height: 10),
         _sessionCard(),
         const SizedBox(height: 8),
         Theme(
@@ -1411,7 +1411,7 @@ class _Tile extends StatelessWidget {
   final Color accent, valueColor;
   @override
   Widget build(BuildContext context) => Container(
-        padding: const EdgeInsets.all(16),
+        padding: const EdgeInsets.all(12),
         decoration: cardDecoration(),
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           Row(children: [
@@ -1429,14 +1429,14 @@ class _Tile extends StatelessWidget {
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(color: dim, fontSize: 13))),
           ]),
-          const SizedBox(height: 10),
+          const SizedBox(height: 6),
           Row(
               crossAxisAlignment: CrossAxisAlignment.baseline,
               textBaseline: TextBaseline.alphabetic,
               children: [
                 Text(value,
                     style: TextStyle(
-                        fontSize: 32,
+                        fontSize: 27,
                         fontWeight: FontWeight.w700,
                         color: valueColor,
                         fontFeatures: tabular)),
