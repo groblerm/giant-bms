@@ -491,7 +491,7 @@ class _DashboardState extends State<Dashboard> {
             _banner(Icons.battery_alert,
                 'Charge is below ${bms.alertPercent.toStringAsFixed(0)}%', lowC),
           if (bms.hasAlarm)
-            _banner(Icons.warning_amber_rounded, bms.activeAlarms.join(', '), lowC),
+            _banner(Icons.info_outline, 'BMS flag set (${bms.activeAlarms.join(', ')})', drawC),
           Text(vw.stateLabel,
               style: TextStyle(
                   color: vw.color,
@@ -569,8 +569,7 @@ class _DashboardState extends State<Dashboard> {
   Widget _statusCard() {
     final chips = <Widget>[
       bms.hasAlarm
-          ? _Chip(Icons.warning_amber_rounded,
-              'Protection: ${bms.activeAlarms.join(', ')}', lowC)
+          ? const _Chip(Icons.info_outline, 'BMS flag set', drawC)
           : const _Chip(Icons.verified_user_outlined, 'No alarms', chargeC),
     ];
     if (bms.chargeMos != null) {
@@ -626,8 +625,9 @@ class _DashboardState extends State<Dashboard> {
           _banner(Icons.battery_alert,
               'Charge is below ${bms.alertPercent.toStringAsFixed(0)}%', lowC),
         if (bms.hasAlarm)
-          _banner(Icons.warning_amber_rounded,
-              'Protection: ${bms.activeAlarms.join(', ')}', lowC),
+          _banner(Icons.info_outline,
+              'The BMS has set a flag (${bms.activeAlarms.join(', ')}). Its meaning is not confirmed. See Battery health.',
+              drawC),
         Center(
           child: SizedBox(
             width: 220,
@@ -1125,7 +1125,22 @@ List<HealthItem> buildHealth(DalyClient b) {
         bal,
         'Cell balance',
         '$dMv mV',
-        'The gap between the highest cell (cell $highIdx) and the lowest (cell $lowIdx). ${bal == HLevel.good ? 'The cells are well matched.' : 'Cells compare best when the pack is nearly full or has rested for a while, so check again after a full charge.'}'));
+        'The gap between the highest cell (cell $highIdx) and the lowest (cell $lowIdx). ${bal == HLevel.good ? 'The cells are well matched.' : ((b.soc ?? 0) >= 95 && dMv >= 100) ? 'The pack reads full and the gap is still large, so this is a real imbalance rather than a timing effect.' : 'Cells compare best when the pack is nearly full or has rested for a while, so check again after a full charge.'}'));
+
+    // one cell running ahead of the rest (typical at the top of a charge)
+    final others = <double>[
+      for (var i = 0; i < cells.length; i++)
+        if (i != highIdx - 1) cells[i]
+    ];
+    final othersAvg = others.reduce((a, c) => a + c) / others.length;
+    final ahead = ((mx - othersAvg) * 1000).round();
+    if (mx >= 3.45 && ahead >= 120) {
+      items.add(HealthItem(
+          HLevel.bad,
+          'Cell running ahead',
+          'Cell $highIdx',
+          'Cell $highIdx is at ${mx.toStringAsFixed(3)} V while the other cells average ${othersAvg.toStringAsFixed(3)} V. The BMS stops charging when the highest cell reaches its limit, so the other cells may never get fully charged, and the built-in balancer is too slow to close a gap this big. This is worth raising with Giant Lithium.'));
+    }
 
     // weakest cell, using the saved history where there is enough of it
     final recent = b.log.length > 2000 ? b.log.sublist(b.log.length - 2000) : b.log;
@@ -1211,7 +1226,8 @@ List<HealthItem> buildHealth(DalyClient b) {
 
   // protection alarms
   items.add(b.hasAlarm
-      ? HealthItem(HLevel.bad, 'Protection alarms', 'Active', b.activeAlarms.join(', '))
+      ? HealthItem(HLevel.watch, 'BMS flag', 'Set',
+          'The BMS has set an internal flag (${b.activeAlarms.join(', ')}). What this flag means on your battery is not confirmed, and the original Smart BMS app shows no warning. It showed up after charging, when one cell was running high, so it may be related to that. If it stays on, mention the code to Giant Lithium.')
       : HealthItem(HLevel.good, 'Protection alarms', 'None',
           'The BMS is not reporting any warnings or protections.'));
 

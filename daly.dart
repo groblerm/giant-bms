@@ -276,7 +276,6 @@ class DalyClient extends ChangeNotifier {
       _lastAlert = null;
     }
     final alarmNow = hasAlarm;
-    if (alarmNow && !_hadAlarm) HapticFeedback.vibrate();
     _hadAlarm = alarmNow;
     _samples.add(_Sample(DateTime.now(), current!));
     final cutoff = DateTime.now().subtract(const Duration(seconds: 45));
@@ -314,31 +313,11 @@ class DalyClient extends ChangeNotifier {
 
   bool get hasAlarm => alarmBytes.any((b) => b != 0);
 
-  static const _alarmTable = <List<String>>[
-    ['Cell voltage high (warning)', 'Cell voltage high', 'Cell voltage low (warning)', 'Cell voltage low', 'Pack voltage high (warning)', 'Pack voltage high', 'Pack voltage low (warning)', 'Pack voltage low'],
-    ['Charge temp high (warning)', 'Charge temp high', 'Charge temp low (warning)', 'Charge temp low', 'Discharge temp high (warning)', 'Discharge temp high', 'Discharge temp low (warning)', 'Discharge temp low'],
-    ['Charge current high (warning)', 'Charge current high', 'Discharge current high (warning)', 'Discharge current high', 'Charge level high (warning)', 'Charge level high', 'Charge level low (warning)', 'Charge level low'],
-    ['Cell imbalance (warning)', 'Cell imbalance', 'Temp difference (warning)', 'Temp difference', '', '', '', ''],
-    ['Charge MOS temp high', 'Discharge MOS temp high', 'Charge MOS sensor fault', 'Discharge MOS sensor fault', 'Charge MOS stuck', 'Discharge MOS stuck', 'Charge MOS open', 'Discharge MOS open'],
-    ['AFE chip fault', 'Cell wire dropped', 'Temp sensor fault', 'EEPROM fault', 'Clock fault', 'Precharge failed', 'Vehicle comm fault', 'Network comm fault'],
-    ['', 'Current sensor fault', 'Pack voltage sensor fault', 'Short circuit protection', 'Low voltage, charging blocked', '', '', ''],
-  ];
-
-  /// Human-readable alarm names (best effort; raw bytes are in Diagnostics).
-  List<String> get activeAlarms {
-    final out = <String>[];
-    for (var i = 0; i < alarmBytes.length && i < _alarmTable.length; i++) {
-      for (var j = 0; j < 8; j++) {
-        if (((alarmBytes[i] >> j) & 1) == 1 && _alarmTable[i][j].isNotEmpty) {
-          out.add(_alarmTable[i][j]);
-        }
-      }
-    }
-    if (out.isEmpty && hasAlarm) {
-      out.add('Alarm code ${alarmBytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join(' ')}');
-    }
-    return out;
-  }
+  /// The BMS raises flags in 8 bytes. Their meaning on this battery is not
+  /// confirmed, so they are shown as a code instead of guessed names.
+  List<String> get activeAlarms => hasAlarm
+      ? ['code ${alarmBytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join(' ')}']
+      : <String>[];
 
   // ---- history log helpers ----
   String encodeLog() => log
