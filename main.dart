@@ -427,6 +427,9 @@ class _DashboardState extends State<Dashboard> {
               } else if (v == 'health') {
                 Navigator.push(context,
                     MaterialPageRoute(builder: (_) => HealthPage(bms: bms)));
+              } else if (v == 'info') {
+                Navigator.push(context,
+                    MaterialPageRoute(builder: (_) => BmsInfoPage(bms: bms)));
               } else if (v == 'explore') {
                 Navigator.push(context,
                     MaterialPageRoute(builder: (_) => ExplorerPage(bms: bms)));
@@ -438,6 +441,7 @@ class _DashboardState extends State<Dashboard> {
             itemBuilder: (_) => const [
               PopupMenuItem(value: 'health', child: Text('Health check')),
               PopupMenuItem(value: 'settings', child: Text('Settings')),
+              PopupMenuItem(value: 'info', child: Text('BMS information')),
               PopupMenuItem(value: 'explore', child: Text('Explore BMS data')),
               PopupMenuItem(value: 'new', child: Text('Find new device')),
             ],
@@ -583,6 +587,16 @@ class _DashboardState extends State<Dashboard> {
     if (bms.dischargeMos != null) {
       final on = bms.dischargeMos == 1;
       chips.add(_Chip(Icons.output, 'Discharge ${on ? 'on' : 'off'}', on ? chargeC : lowC));
+    }
+    if (bms.chargeMos == null &&
+        bms.extraWords.length >= 4 &&
+        bms.extraWords[2] <= 1 &&
+        bms.extraWords[3] <= 1) {
+      final cOn = bms.extraWords[2] == 1, dOn = bms.extraWords[3] == 1;
+      chips.add(_Chip(Icons.input, 'Charge switch: ${cOn ? 'on' : 'off'} (likely)',
+          cOn ? chargeC : drawC));
+      chips.add(_Chip(Icons.output, 'Discharge switch: ${dOn ? 'on' : 'off'} (likely)',
+          dOn ? chargeC : drawC));
     }
     if (bms.extraWords.isNotEmpty) {
       final st = bms.extraWords[0];
@@ -1501,6 +1515,179 @@ class _ExplorerPageState extends State<ExplorerPage> {
                       fontFamily: 'monospace',
                       fontSize: 11,
                       color: (l.contains('no reply') || l.contains('error')) ? dim : ink)),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+// ───────────────────────── BMS information ─────────────────────────
+
+class BmsInfoPage extends StatefulWidget {
+  const BmsInfoPage({super.key, required this.bms});
+  final DalyClient bms;
+  @override
+  State<BmsInfoPage> createState() => _BmsInfoPageState();
+}
+
+class _BmsInfoPageState extends State<BmsInfoPage> {
+  final Map<int, int> regs = {};
+  bool loading = true;
+  bool stop = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  @override
+  void dispose() {
+    stop = true;
+    widget.bms.exploring = false;
+    super.dispose();
+  }
+
+  Future<void> _load() async {
+    setState(() {
+      loading = true;
+      regs.clear();
+    });
+    const starts = [0x0086, 0x008E, 0x0096, 0x009E, 0x00AE, 0x00B6, 0x00BE, 0x00C6];
+    for (final st in starts) {
+      if (stop) return;
+      final r = await widget.bms.readRegisters(st, 8);
+      final d = r.data;
+      if (d != null) {
+        for (var i = 0; i + 1 < d.length; i += 2) {
+          regs[st + (i ~/ 2)] = (d[i] << 8) | d[i + 1];
+        }
+      }
+      if (mounted) setState(() {});
+    }
+    widget.bms.exploring = false;
+    if (mounted) setState(() => loading = false);
+  }
+
+  String _h4(int v) => v.toRadixString(16).padLeft(4, '0').toUpperCase();
+
+  String _ascii(List<int> list) {
+    final out = <int>[];
+    for (final r in list) {
+      final v = regs[r];
+      if (v == null) continue;
+      for (final c in [v >> 8, v & 0xFF]) {
+        if (c >= 32 && c < 127) out.add(c);
+      }
+    }
+    return String.fromCharCodes(out);
+  }
+
+  Widget _row(String label, String value, {String? note}) => Padding(
+        padding: const EdgeInsets.symmetric(vertical: 8),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Row(children: [
+            Expanded(child: Text(label, style: const TextStyle(color: dim, fontSize: 13))),
+            Text(value, style: const TextStyle(fontWeight: FontWeight.w700)),
+          ]),
+          if (note != null)
+            Padding(
+                padding: const EdgeInsets.only(top: 2),
+                child: Text(note, style: const TextStyle(color: dim, fontSize: 11))),
+        ]),
+      );
+
+  Widget _card(String title, List<Widget> rows) => Container(
+        margin: const EdgeInsets.only(bottom: 12),
+        padding: const EdgeInsets.all(16),
+        decoration: cardDecoration(),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text(title, style: const TextStyle(color: dim, fontSize: 13)),
+          const SizedBox(height: 4),
+          ...rows,
+        ]),
+      );
+
+  @override
+  Widget build(BuildContext context) {
+    String volts(int r, double div, int dec) =>
+        regs[r] == null ? '--' : '${(regs[r]! / div).toStringAsFixed(dec)} V';
+    String amps(int r) =>
+        regs[r] == null ? '--' : '${((regs[r]! - 30000) / 10).toStringAsFixed(0)} A';
+    String temp(int r) => regs[r] == null ? '--' : '${regs[r]! - 40} °C';
+    String text(List<int> l) {
+      final t = _ascii(l);
+      return t.isEmpty ? '--' : t;
+    }
+
+    String dateGuess() {
+      final a = regs[0xCC], b = regs[0xCD];
+      if (a == null || b == null) return '--';
+      String two(int v) => v.toString().padLeft(2, '0');
+      return '20${two(a >> 8)}-${two(a & 0xFF)}-${two(b >> 8)}';
+    }
+
+    final raw = regs.keys.toList()..sort();
+    return Scaffold(
+      appBar: AppBar(
+          title: const Text('BMS information'), backgroundColor: Colors.transparent),
+      body: Container(
+        decoration: pageGradient,
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(20, 8, 20, 40),
+          children: [
+            if (loading) const LinearProgressIndicator(),
+            if (!loading && regs.isEmpty)
+              const Padding(
+                padding: EdgeInsets.symmetric(vertical: 24),
+                child: Text(
+                    'No reply from the battery. Make sure it is connected, then reopen this page.',
+                    style: TextStyle(color: dim)),
+              ),
+            if (regs.isNotEmpty) ...[
+              const SizedBox(height: 12),
+              _card('Hardware', [
+                _row('Controller chip', text([0xB9, 0xBA, 0xBB, 0xBC])),
+                _row('Version code', text([0xC9, 0xCA, 0xCB])),
+                _row('Date code', dateGuess(), note: 'A guess based on the pattern.'),
+              ]),
+              _card('Protection limits set in the BMS', [
+                _row('Cell over-voltage', volts(0x8B, 1000, 2)),
+                _row('Cell under-voltage', volts(0x8D, 1000, 2)),
+                _row('Pack over-voltage', volts(0x8F, 10, 1)),
+                _row('Pack under-voltage', volts(0x91, 10, 1)),
+                _row('Current limits', '${amps(0x96)} / ${amps(0x93)}',
+                    note: 'Charge / discharge. Which is which is a guess.'),
+                _row('Temperature limits',
+                    '${temp(0x97)}, ${temp(0x99)}, ${temp(0x9B)}, ${temp(0x9D)}',
+                    note: 'Order is not confirmed.'),
+              ]),
+              _card('Other values (not identified yet)', [
+                for (final r in [0x86, 0x8A, 0x9F, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5])
+                  if (regs[r] != null) _row('Register ${_h4(r)}', '${regs[r]}'),
+              ]),
+              Theme(
+                data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
+                child: ExpansionTile(
+                  tilePadding: EdgeInsets.zero,
+                  title: const Text('All values read (hex)',
+                      style: TextStyle(color: dim, fontSize: 13)),
+                  children: [
+                    for (final r in raw)
+                      Align(
+                          alignment: Alignment.centerLeft,
+                          child: Text('${_h4(r)}: ${_h4(regs[r]!)}',
+                              style: const TextStyle(
+                                  fontFamily: 'monospace', fontSize: 11, color: dim))),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 8),
+              const Text(
+                  'Read from the battery. The labels are my best reading of the Daly data layout and are not confirmed, so check anything important with Giant Lithium.',
+                  style: TextStyle(color: dim, fontSize: 12, height: 1.4)),
+            ],
           ],
         ),
       ),
