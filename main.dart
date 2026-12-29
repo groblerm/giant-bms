@@ -427,6 +427,9 @@ class _DashboardState extends State<Dashboard> {
               } else if (v == 'health') {
                 Navigator.push(context,
                     MaterialPageRoute(builder: (_) => HealthPage(bms: bms)));
+              } else if (v == 'explore') {
+                Navigator.push(context,
+                    MaterialPageRoute(builder: (_) => ExplorerPage(bms: bms)));
               } else if (v == 'new') {
                 Navigator.pushReplacement(context,
                     MaterialPageRoute(builder: (_) => const ScanPage(canCancel: true)));
@@ -435,6 +438,7 @@ class _DashboardState extends State<Dashboard> {
             itemBuilder: (_) => const [
               PopupMenuItem(value: 'health', child: Text('Health check')),
               PopupMenuItem(value: 'settings', child: Text('Settings')),
+              PopupMenuItem(value: 'explore', child: Text('Explore BMS data')),
               PopupMenuItem(value: 'new', child: Text('Find new device')),
             ],
           ),
@@ -579,6 +583,13 @@ class _DashboardState extends State<Dashboard> {
     if (bms.dischargeMos != null) {
       final on = bms.dischargeMos == 1;
       chips.add(_Chip(Icons.output, 'Discharge ${on ? 'on' : 'off'}', on ? chargeC : lowC));
+    }
+    if (bms.extraWords.isNotEmpty) {
+      final st = bms.extraWords[0];
+      chips.add(_Chip(
+          Icons.sync_alt,
+          'BMS state: ${st == 0 ? 'resting' : st == 1 ? 'charging' : st == 2 ? 'discharging' : 'code $st'}',
+          voltC));
     }
     return Container(
       padding: const EdgeInsets.all(16),
@@ -794,8 +805,20 @@ class _DashboardState extends State<Dashboard> {
               Align(
                 alignment: Alignment.centerLeft,
                 child: Text(
-                    '${bms.status} · sent ${bms.txCount} · received ${bms.rxCount}${bms.lastError.isEmpty ? '' : '\nError: ${bms.lastError}'}\nAlarm bytes: ${bms.alarmBytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join(' ')}\nBlock 2 words: ${bms.block2.map((w) => w.toRadixString(16)).join(' ')}',
+                    '${bms.status} · sent ${bms.txCount} · received ${bms.rxCount}${bms.lastError.isEmpty ? '' : '\nError: ${bms.lastError}'}\nAlarm bytes: ${bms.alarmBytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join(' ')}\nBlock 2 words: ${bms.block2.map((w) => w.toRadixString(16)).join(' ')}\nBMS words (94, 104, 106, 108, 114): ${bms.extraWords.join(' ')}',
                     style: const TextStyle(color: dim, fontSize: 12)),
+              ),
+              TextButton.icon(
+                onPressed: bms.lastFrameHex.isEmpty
+                    ? null
+                    : () async {
+                        await Clipboard.setData(ClipboardData(text: bms.lastFrameHex));
+                        if (!context.mounted) return;
+                        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+                            content: Text('Latest full data frame copied.')));
+                      },
+                icon: const Icon(Icons.copy, size: 16),
+                label: const Text('Copy latest data frame'),
               ),
               const SizedBox(height: 6),
               for (final l in bms.rawLog)
@@ -1344,6 +1367,141 @@ class HealthPage extends StatelessWidget {
               ],
             );
           },
+        ),
+      ),
+    );
+  }
+}
+
+// ───────────────────────── Explorer ─────────────────────────
+
+class ExplorerPage extends StatefulWidget {
+  const ExplorerPage({super.key, required this.bms});
+  final DalyClient bms;
+  @override
+  State<ExplorerPage> createState() => _ExplorerPageState();
+}
+
+class _ExplorerPageState extends State<ExplorerPage> {
+  final startC = TextEditingController(text: '003E');
+  final endC = TextEditingController(text: '00FF');
+  final sizeC = TextEditingController(text: '8');
+  final List<String> out = [];
+  bool running = false;
+  bool stop = false;
+
+  @override
+  void dispose() {
+    stop = true;
+    widget.bms.exploring = false;
+    startC.dispose();
+    endC.dispose();
+    sizeC.dispose();
+    super.dispose();
+  }
+
+  String _h4(int v) => v.toRadixString(16).padLeft(4, '0').toUpperCase();
+
+  Future<void> _scan() async {
+    final start = int.tryParse(startC.text.trim(), radix: 16);
+    final end = int.tryParse(endC.text.trim(), radix: 16);
+    final size = (int.tryParse(sizeC.text.trim()) ?? 8).clamp(1, 32).toInt();
+    if (start == null || end == null || end < start || end > 0xFFFF) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('Enter From and To as hex, for example 003E and 00FF.')));
+      return;
+    }
+    setState(() {
+      running = true;
+      stop = false;
+      out.clear();
+    });
+    var reg = start;
+    while (reg <= end && !stop) {
+      final n = math.min(size, end - reg + 1);
+      final r = await widget.bms.readRegisters(reg, n);
+      final d = r.data;
+      String line;
+      if (d != null) {
+        final words = [for (var i = 0; i + 1 < d.length; i += 2) (d[i] << 8) | d[i + 1]];
+        line = '${_h4(reg)}: ${words.map((w) => w.toRadixString(16).padLeft(4, '0')).join(' ')}';
+      } else if (r.error != null) {
+        line = '${_h4(reg)} (+$n): error code ${r.error}';
+      } else {
+        line = '${_h4(reg)} (+$n): no reply';
+      }
+      if (!mounted) return;
+      setState(() => out.add(line));
+      reg += n;
+    }
+    widget.bms.exploring = false;
+    if (mounted) setState(() => running = false);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+          title: const Text('Explore BMS data'), backgroundColor: Colors.transparent),
+      body: Container(
+        decoration: pageGradient,
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(20, 8, 20, 40),
+          children: [
+            const Text(
+                'Asks the battery for blocks of its internal data and shows what comes back. This is read-only: it never writes to the battery or changes any setting. Numbers are in hex.',
+                style: TextStyle(color: dim, fontSize: 13, height: 1.4)),
+            const SizedBox(height: 16),
+            Row(children: [
+              Expanded(
+                  child: TextField(
+                      controller: startC,
+                      decoration: const InputDecoration(labelText: 'From (hex)'))),
+              const SizedBox(width: 12),
+              Expanded(
+                  child: TextField(
+                      controller: endC,
+                      decoration: const InputDecoration(labelText: 'To (hex)'))),
+              const SizedBox(width: 12),
+              Expanded(
+                  child: TextField(
+                      controller: sizeC,
+                      keyboardType: TextInputType.number,
+                      decoration: const InputDecoration(labelText: 'Block size'))),
+            ]),
+            const SizedBox(height: 16),
+            Row(children: [
+              Expanded(
+                child: FilledButton.icon(
+                  icon: Icon(running ? Icons.stop : Icons.search),
+                  label: Text(running ? 'Stop' : 'Scan'),
+                  onPressed: running ? () => setState(() => stop = true) : _scan,
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: OutlinedButton.icon(
+                  icon: const Icon(Icons.copy),
+                  label: const Text('Copy results'),
+                  onPressed: out.isEmpty
+                      ? null
+                      : () async {
+                          await Clipboard.setData(ClipboardData(text: out.join('\n')));
+                          if (!context.mounted) return;
+                          ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(content: Text('Copied. Paste it into the chat.')));
+                        },
+                ),
+              ),
+            ]),
+            const SizedBox(height: 16),
+            for (final l in out)
+              Text(l,
+                  style: TextStyle(
+                      fontFamily: 'monospace',
+                      fontSize: 11,
+                      color: (l.contains('no reply') || l.contains('error')) ? dim : ink)),
+          ],
         ),
       ),
     );

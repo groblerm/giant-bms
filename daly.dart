@@ -50,6 +50,13 @@ class DalyClient extends ChangeNotifier {
   List<int> block2 = []; // raw 16-bit words of the second data block
   int _pollN = 0;
 
+  // register explorer
+  bool exploring = false;
+  Completer<RegReply>? _pending;
+  int _expectLen = 0;
+  List<int> extraWords = []; // words at 94, 104, 106, 108, 114 (meaning unconfirmed)
+  String lastFrameHex = '';
+
   // history log (one row every 30 s)
   final List<LogRow> log = [];
   int _lastLogSec = 0;
@@ -118,7 +125,7 @@ class DalyClient extends ChangeNotifier {
   }
 
   Future<void> _poll() async {
-    if (!connected || _tx == null || _polling) return;
+    if (!connected || _tx == null || _polling || exploring) return;
     _polling = true;
     try {
       _pollN++;
@@ -188,6 +195,19 @@ class DalyClient extends ChangeNotifier {
         }
       } else {
         if (_buf.length < 3) break;
+        if (_buf[1] == 0x83) {
+          if (_buf.length < 5) break;
+          final ef = _buf.sublist(0, 5);
+          final ecrc = _crc16(ef.sublist(0, 3));
+          if ((ecrc & 0xFF) == ef[3] && (ecrc >> 8) == ef[4]) {
+            _buf.removeRange(0, 5);
+            final pend = _pending;
+            if (pend != null && !pend.isCompleted) pend.complete(RegReply(null, ef[2]));
+          } else {
+            _buf.removeAt(0);
+          }
+          continue;
+        }
         if (_buf[1] != 0x03 || _buf[2] > 200 || _buf[2] == 0) {
           _buf.removeAt(0);
           continue;
@@ -198,8 +218,14 @@ class DalyClient extends ChangeNotifier {
         final crc = _crc16(frame.sublist(0, total - 2));
         if ((crc & 0xFF) == frame[total - 2] && (crc >> 8) == frame[total - 1]) {
           _buf.removeRange(0, total);
-          _mode = 'modbus';
-          _handleModbus(frame.sublist(3, total - 2));
+          final payload = frame.sublist(3, total - 2);
+          final pend = _pending;
+          if (pend != null && !pend.isCompleted && payload.length == _expectLen) {
+            pend.complete(RegReply(payload, null));
+          } else {
+            _mode = 'modbus';
+            _handleModbus(payload);
+          }
         } else {
           _buf.removeAt(0);
         }
@@ -214,7 +240,11 @@ class DalyClient extends ChangeNotifier {
       return;
     }
     if (p.length < 100) return;
-    if (p.length >= 124) alarmBytes = p.sublist(116, 124);
+    if (p.length >= 124) {
+      alarmBytes = p.sublist(116, 124);
+      extraWords = [for (final i in [94, 104, 106, 108, 114]) (p[i] << 8) | p[i + 1]];
+      lastFrameHex = p.map((b) => b.toRadixString(16).padLeft(2, '0')).join(' ');
+    }
     int u16(int i) => (p[i] << 8) | p[i + 1];
     voltage = u16(80) / 10.0;
     current = (u16(82) - 30000) / 10.0;
@@ -301,6 +331,29 @@ class DalyClient extends ChangeNotifier {
         break;
     }
     _notify();
+  }
+
+  /// Read-only request for [count] registers starting at [reg].
+  Future<RegReply> readRegisters(int reg, int count) async {
+    exploring = true;
+    var waited = 0;
+    while (_polling && waited < 3000) {
+      await Future.delayed(const Duration(milliseconds: 100));
+      waited += 100;
+    }
+    if (!connected || _tx == null) return RegReply(null, null);
+    final c = Completer<RegReply>();
+    _pending = c;
+    _expectLen = count * 2;
+    try {
+      await _tx!.write(_modbusRead(reg, count));
+      return await c.future.timeout(const Duration(milliseconds: 1500),
+          onTimeout: () => RegReply(null, null));
+    } catch (e) {
+      return RegReply(null, null);
+    } finally {
+      _pending = null;
+    }
   }
 
   void _handleBlock2(List<int> p) {
@@ -414,4 +467,10 @@ class LogRow {
   final double soc, v, a, temp;
   final int delta; // cell imbalance in mV
   final int lowCell; // 1-based number of the lowest cell, 0 = unknown
+}
+
+class RegReply {
+  RegReply(this.data, this.error);
+  final List<int>? data;
+  final int? error; // Modbus exception code, if the battery refused
 }
